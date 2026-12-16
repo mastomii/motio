@@ -1,0 +1,9 @@
+# Motio links ONLY against the FFmpeg bundled in vendor/ffmpeg, never a system install.
+[env]
+FFMPEG_DIR = { value = "vendor/ffmpeg", relative = true }
+# libclang is only needed at build time (bindgen for ffmpeg-sys-next); it is not shipped.
+LIBCLANG_PATH = "C:\\Program Files\\LLVM\\bin"
+
+[target.x86_64-pc-windows-msvc]
+# Static C runtime: motio.exe does not need the VC++ Redistributable.
+rustflags = ["-C", "target-feature=+crt-static"]

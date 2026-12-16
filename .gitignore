@@ -1,0 +1,6 @@
+/target
+/dist
+# Downloaded by scripts/fetch-deps.ps1
+/vendor/ffmpeg/
+/vendor/rife/*.dll
+/vendor/rife/onnxruntime-*.txt
