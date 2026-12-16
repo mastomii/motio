@@ -24,6 +24,12 @@ needs ships with it: no codec packs, no FFmpeg install, no runtime to set up.
 
 <div align="center">
 
+
+
+https://github.com/user-attachments/assets/0af4aa6f-d82a-4246-bcd5-5086b78ff963
+
+
+
 <a href="docs/demo.mp4"><img src="docs/demo-poster.jpg" width="900" alt="Play the comparison video: the same seconds of Big Buck Bunny at the original 24 fps and in Motio at 60 fps" /></a>
 
 <sub><b><a href="docs/demo.mp4">▶ Watch the comparison (MP4, 60 fps)</a></b> - the same seconds twice, the original 24 fps
