@@ -35,6 +35,8 @@ pub struct Config {
     pub sub_style: crate::ui::SubStyle,
     /// Hide advert / credit lines in subtitles.
     pub hide_ads: bool,
+    /// Window height in physical pixels, 0 = the video's native size.
+    pub window_height: u32,
 }
 
 impl Default for Config {
@@ -58,6 +60,7 @@ impl Default for Config {
             lock_aspect: true,
             sub_style: crate::ui::SubStyle::default(),
             hide_ads: true,
+            window_height: 0,
         }
     }
 }
@@ -111,6 +114,10 @@ impl Config {
                 "sub_color" => c.sub_style.color = v.parse::<u8>().unwrap_or(0).min(crate::ui::SUB_COLORS.len() as u8 - 1),
                 "sub_box" => c.sub_style.boxed = v == "true",
                 "hide_ads" => c.hide_ads = v != "false",
+                "window_height" => {
+                    let h = v.parse::<u32>().unwrap_or(0);
+                    c.window_height = if matches!(h, 720 | 1080 | 1440 | 2160) { h } else { 0 };
+                }
                 "muted" => c.muted = v == "true",
                 "interpolate" => c.interpolate = v != "false",
                 "enhance" => c.enhance = v != "false",
@@ -165,7 +172,7 @@ impl Config {
         s += &format!("eq={}\n", d.eq.iter().map(|g| format!("{g:.1}")).collect::<Vec<_>>().join(","));
         s += &format!("bass={:.1}\ndialogue={:.2}\nsurround={:.2}\nnight={}\nleveler={}\n", d.bass, d.dialogue, d.surround, d.night, d.leveler);
         let st = &self.sub_style;
-        s += &format!("autoplay={}\nhide_ads={}\nlock_aspect={}\n", self.autoplay, self.hide_ads, self.lock_aspect);
+        s += &format!("autoplay={}\nhide_ads={}\nlock_aspect={}\nwindow_height={}\n", self.autoplay, self.hide_ads, self.lock_aspect, self.window_height);
         s += &format!("sub_font={}\nsub_size={:.2}\nsub_pos={:.3}\nsub_color={}\nsub_box={}\n", st.font, st.size, st.pos, st.color, st.boxed);
         for r in &self.recent {
             s += &format!("recent={r}\n");
