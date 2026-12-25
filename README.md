@@ -50,8 +50,11 @@ Footage: <i>Big Buck Bunny</i> © Blender Foundation, <a href="https://peach.ble
   outline and position, a delay control, and **auto-sync** that lines a subtitle file up with the
   speech.
 - **Made for watching** - resume where you left off, the next file in the folder plays on its own,
-  playback speed with pitch kept, audio and subtitle track choice, a window that keeps the
-  video's shape when you resize it, mini player, always on top, screenshots and opening URLs.
+  TV episode intros are detected automatically so a **Skip intro** button appears during them,
+  and replay starts the video over when it finishes. Pick a window size (Real size, 720p, 1080p,
+  1440p or 2160p) from the view or right-click menu, keep playback speed with pitch kept, choose
+  audio and subtitle tracks, keep the video's shape when you resize it, use a mini player, stay
+  always on top, take screenshots and open URLs. The title bar uses macOS-style window buttons.
 - **Standalone** - FFmpeg 9.1, ONNX Runtime and the model are bundled and the C runtime is linked
   statically. Nothing to install besides a GPU driver.
 
@@ -109,8 +112,8 @@ motio.exe video.mkv --no-enhance   # skip GPU scaling and enhancement
 ```
 
 Move the mouse to show the controls; they hide again on their own. Right-click the video for the
-menu, double-click for fullscreen, and use the mouse wheel for volume (5% a notch). Settings live
-in `%APPDATA%\Motio\motio.ini`.
+menu (including **Window size** presets), double-click for fullscreen, and use the mouse wheel for
+volume (5% a notch). Settings live in `%APPDATA%\Motio\motio.ini`.
 
 ### Keyboard shortcuts
 
@@ -172,7 +175,7 @@ To build the installer and the portable zip as the release does (needs
 powershell -ExecutionPolicy Bypass -File packaging\package.ps1
 ```
 
-Pushing a tag such as `v0.1.0` runs the same build on GitHub Actions and puts both downloads in
+Pushing a tag such as `v0.2.0` runs the same build on GitHub Actions and puts both downloads in
 a draft release.
 
 ## License
