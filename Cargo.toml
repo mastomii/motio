@@ -1,6 +1,6 @@
 [package]
 name = "motio"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A fast GPU video player for Windows with real-time 60 fps frame interpolation"
 license = "MIT"
