@@ -15,6 +15,7 @@ mod audio;
 mod clock;
 mod dsp;
 mod config;
+mod intro;
 mod media;
 mod probe;
 mod render;
@@ -123,6 +124,17 @@ struct Session {
     synced: Option<String>,
     /// When the end of the file was reached (for auto-next).
     ended: Option<Instant>,
+    /// Stopped at the end; the play button offers replay.
+    finished: bool,
+    /// Detected opening (chapter metadata or repeated audio across episodes).
+    intro: Option<intro::Intro>,
+}
+
+/// Audio intro detection running in the background.
+struct IntroJob {
+    path: String,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<Option<intro::Intro>, String>>,
 }
 
 /// Auto-sync running in the background.
@@ -200,6 +212,9 @@ struct App {
     last_spectrum: Option<Instant>,
     last_audio_log: Option<Instant>,
     sync: Option<SyncJob>,
+    intro_job: Option<IntroJob>,
+    /// Window height in physical pixels, 0 = the video's native size.
+    window_height: u32,
     /// External subtitle files decoded in the background: (path, events).
     sub_tx: mpsc::Sender<(String, Result<Vec<SubEvent>, String>)>,
     sub_rx: mpsc::Receiver<(String, Result<Vec<SubEvent>, String>)>,
@@ -283,6 +298,7 @@ impl App {
     }
 
     fn open(&mut self, path: &str) {
+        self.cancel_intro();
         self.remember_position();
         self.session = None; // stops the old decode thread
         if let Some(r) = self.renderer.as_mut() {
@@ -301,10 +317,12 @@ impl App {
                     info.width, info.height, info.fps, info.duration, info.has_audio, self.settings.target.fps
                 );
                 if let Some(r) = &self.renderer {
-                    fit_window(&r.window, info.width, info.height);
+                    fit_window(&r.window, info.width, info.height, self.window_height);
                 }
                 let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
                 let externals = subs::find_external(path);
+                let chapter_intro = intro::from_chapters(&info.chapters, info.duration);
+                let can_audio_intro = info.has_audio && !path.contains("://");
                 self.session = Some(Session {
                     media,
                     clock,
@@ -322,6 +340,8 @@ impl App {
                     sub_orig: None,
                     synced: None,
                     ended: None,
+                    finished: false,
+                    intro: chapter_intro,
                 });
                 if let Some(j) = self.sync.take() {
                     j.cancel.store(true, Ordering::Relaxed);
@@ -338,6 +358,9 @@ impl App {
                 }
                 self.current = Some(path.to_string());
                 self.siblings = siblings(path);
+                if can_audio_intro && chapter_intro.is_none() {
+                    self.start_intro_job(path);
+                }
                 self.recent.retain(|r| !r.eq_ignore_ascii_case(path));
                 self.recent.insert(0, path.to_string());
                 self.recent.truncate(10);
@@ -366,6 +389,7 @@ impl App {
         if let Some(j) = self.sync.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
+        self.cancel_intro();
         self.remember_position();
         self.save_config();
         self.previewer.close();
@@ -382,6 +406,59 @@ impl App {
         if let Some(a) = &self.audio {
             a.shared.flush_and_wait();
         }
+    }
+
+    fn cancel_intro(&mut self) {
+        if let Some(j) = self.intro_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Decode the audio of this file and its siblings in the background.
+    fn start_intro_job(&mut self, path: &str) {
+        let sibs: Vec<String> = self.siblings.iter().filter(|p| !intro::same_file(p, path)).cloned().collect();
+        if sibs.is_empty() {
+            return;
+        }
+        let owned = path.to_string();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (c, p) = (cancel.clone(), owned.clone());
+        let spawned = std::thread::Builder::new().name("motio-intro".into()).spawn(move || {
+            let _ = tx.send(intro::detect(&p, &sibs, &c));
+        });
+        match spawned {
+            Ok(_) => self.intro_job = Some(IntroJob { path: owned, cancel, rx }),
+            Err(e) => log::warn!("intro detector: {e}"),
+        }
+    }
+
+    fn skip_intro(&mut self) {
+        let Some(end) = self.session.as_ref().and_then(|s| s.intro).map(|i| i.end) else { return };
+        self.seek_to(end);
+        self.toast("Intro skipped");
+    }
+
+    fn set_window_height(&mut self, height: u32) {
+        if !matches!(height, 0 | 720 | 1080 | 1440 | 2160) {
+            return;
+        }
+        self.window_height = height;
+        self.save_config();
+        if self.mini.is_some() {
+            self.toggle_mini();
+        }
+        let Some(r) = self.renderer.as_ref() else { return };
+        let Some(s) = self.session.as_ref() else { return };
+        let w = &r.window;
+        if w.fullscreen().is_some() {
+            w.set_fullscreen(None);
+        }
+        if w.is_maximized() {
+            w.set_maximized(false);
+        }
+        fit_window(w, s.media.info.width, s.media.info.height, height);
+        self.toast2("Window size", ui::window_size_label(height));
     }
 
     fn open_dialog(&mut self) {
@@ -430,7 +507,7 @@ impl App {
             w.set_fullscreen(None);
         }
         if let Some((pos, size, top)) = self.mini.take() {
-            w.set_min_inner_size(Some(LogicalSize::new(560.0, 340.0)));
+            w.set_min_inner_size(Some(LogicalSize::new(320.0, 180.0)));
             let _ = w.request_inner_size(size);
             w.set_outer_position(pos);
             if !top {
@@ -488,6 +565,7 @@ impl App {
         s.epoch += 1;
         s.queue.clear();
         s.pending_seek = Some(t);
+        s.finished = false;
     }
 
     fn stop(&mut self) {
@@ -541,6 +619,13 @@ impl App {
     }
 
     fn toggle_pause(&mut self) {
+        if self.session.as_ref().is_some_and(|s| s.finished) {
+            self.seek_to(0.0);
+            if let Some(s) = &self.session {
+                s.clock.set_paused(false);
+            }
+            return;
+        }
         if let Some(s) = &self.session {
             s.clock.set_paused(!s.clock.paused());
         }
@@ -646,6 +731,7 @@ impl App {
             lock_aspect: self.lock_aspect,
             sub_style: self.sub_style.clone(),
             hide_ads: self.hide_ads,
+            window_height: self.window_height,
         }
         .save();
     }
@@ -661,6 +747,7 @@ impl App {
             pos: 0.0,
             duration: 0.0,
             paused: false,
+            finished: false,
             volume: self.volume,
             muted: self.muted,
             has_audio: false,
@@ -714,6 +801,8 @@ impl App {
             spectrum: self.spectrum.levels.clone(),
             autoplay: self.autoplay,
             compare: self.compare,
+            intro: None,
+            window_height: self.window_height,
         };
         if let Some(s) = &self.session {
             let st = s.media.status.lock().unwrap().clone();
@@ -722,6 +811,7 @@ impl App {
             v.pos = s.pending_seek.unwrap_or(s.last_pts);
             v.duration = s.media.info.duration;
             v.paused = s.clock.paused();
+            v.finished = s.finished;
             v.has_audio = s.media.info.has_audio;
             v.interp_active = st.interpolating;
             v.interp_engine = st.engine;
@@ -731,6 +821,7 @@ impl App {
             let i = &s.media.info;
             v.chapters = i.chapters.clone();
             v.video_size = (i.width, i.height);
+            v.intro = s.intro.map(|x| (x.start, x.end));
             v.audio_tracks = i.audio_tracks.clone();
             v.audio_track = s.audio_track;
             v.sub_tracks = i.sub_tracks.iter().map(|(idx, l)| (SubSel::Embedded(*idx), l.clone())).collect();
@@ -759,6 +850,10 @@ impl App {
             info.push(("Audio".to_string(), if i.audio.is_empty() { "None".to_string() } else { i.audio.clone() }));
             if !i.chapters.is_empty() {
                 info.push(("Chapters".to_string(), i.chapters.len().to_string()));
+            }
+            if let Some(x) = s.intro {
+                let long = i.duration >= 3600.0;
+                info.push(("Intro".to_string(), format!("{} – {}", ui::fmt_time(x.start, long), ui::fmt_time(x.end, long))));
             }
             if let Some(dir) = self.current.as_deref().and_then(|c| Path::new(c).parent()) {
                 info.push(("Folder".to_string(), dir.to_string_lossy().into_owned()));
@@ -855,6 +950,8 @@ impl App {
             }
             A::ToggleCompare => self.toggle_compare(),
             A::Screenshot => self.screenshot(),
+            A::SkipIntro => self.skip_intro(),
+            A::SetWindowHeight(h) => self.set_window_height(h),
             A::ToggleSettingsPanel | A::About | A::Shortcuts | A::OpenUrlDialog => {} // handled by the UI
         }
     }
@@ -1194,6 +1291,32 @@ impl App {
             }
         }
 
+        let intro_done = match &self.intro_job {
+            Some(j) => match j.rx.try_recv() {
+                Ok(r) => Some(Some(r)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        if let Some(done) = intro_done {
+            let job = self.intro_job.take().unwrap();
+            if self.current.as_deref() == Some(job.path.as_str()) {
+                match done {
+                    Some(Ok(Some(i))) => {
+                        log::info!("intro detected: {:.1}–{:.1} s", i.start, i.end);
+                        if let Some(s) = self.session.as_mut() {
+                            s.intro = Some(i);
+                        }
+                    }
+                    Some(Ok(None)) => log::debug!("intro: no repeated opening found"),
+                    Some(Err(e)) if e == "cancelled" => {}
+                    Some(Err(e)) => log::warn!("intro detection failed: {e}"),
+                    None => log::warn!("intro detector stopped unexpectedly"),
+                }
+            }
+        }
+
         if let Some(job) = &self.sync {
             if let Ok(res) = job.rx.try_recv() {
                 let job = self.sync.take().unwrap();
@@ -1273,6 +1396,7 @@ impl App {
                         }
                         _ => {
                             s.clock.set_paused(true);
+                            s.finished = true;
                         }
                     }
                 }
@@ -1470,19 +1594,33 @@ fn siblings(path: &str) -> Vec<String> {
     v
 }
 
-/// Size the window so the video shows at up to 1:1, within 85% of the screen.
-fn fit_window(w: &Window, vw: u32, vh: u32) {
+/// Size the window to the video's native pixels, or to the chosen window
+/// height, capped to the monitor so it always stays on screen.
+fn fit_window(w: &Window, vw: u32, vh: u32, window_height: u32) {
     if w.fullscreen().is_some() || w.is_maximized() || vw == 0 || vh == 0 {
         return;
     }
     let dpi = w.scale_factor();
-    let chrome = 0.0; // the title bar and controls float over the video
     let (mw, mh) = w.current_monitor().map(|m| (m.size().width as f64, m.size().height as f64)).unwrap_or((1920.0, 1080.0));
-    let scale = (mw * 0.85 / vw as f64).min((mh * 0.85 - chrome) / vh as f64).min(1.0);
-    // wide enough for the whole control deck (time, timeline, feature pills)
-    let min_w = (1200.0 * dpi).min(mw * 0.85);
-    let width = (vw as f64 * scale).max(min_w);
-    let height = (width * vh as f64 / vw as f64).min(vh as f64 * scale.max(min_w / vw as f64)) + chrome;
+    let preset = if matches!(window_height, 720 | 1080 | 1440 | 2160) { window_height } else { 0 };
+    let (mut width, mut height) = if preset == 0 {
+        (vw as f64, vh as f64)
+    } else {
+        let h = preset as f64;
+        (h * vw as f64 / vh as f64, h)
+    };
+    let fit = (mw * 0.92 / width).min(mh * 0.92 / height).min(1.0);
+    width *= fit;
+    height *= fit;
+    // The window still has to be usable at small native sizes.
+    let min_w = 320.0 * dpi;
+    let min_h = 180.0 * dpi;
+    if width < min_w {
+        width = min_w.min(mw * 0.92);
+    }
+    if height < min_h {
+        height = min_h.min(mh * 0.92);
+    }
     let _ = w.request_inner_size(PhysicalSize::new(width.round() as u32, height.round() as u32));
 }
 
@@ -1501,7 +1639,7 @@ impl ApplicationHandler for App {
             .with_title("Motio")
             .with_decorations(false)
             .with_inner_size(LogicalSize::new(1120.0, 700.0))
-            .with_min_inner_size(LogicalSize::new(560.0, 340.0))
+            .with_min_inner_size(LogicalSize::new(320.0, 180.0))
             .with_window_icon(icon.clone());
         #[cfg(windows)]
         {
@@ -1552,7 +1690,7 @@ impl ApplicationHandler for App {
                 let p = path.to_string_lossy().into_owned();
                 self.open(&p);
             }
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 self.on_key(event.logical_key.clone());
             }
             WindowEvent::RedrawRequested => {
@@ -1736,6 +1874,8 @@ fn main() -> Result<()> {
         last_spectrum: None,
         last_audio_log: None,
         sync: None,
+        intro_job: None,
+        window_height: cfg.window_height,
         sub_tx,
         sub_rx,
         initial_sub: args.sub,

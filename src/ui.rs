@@ -41,7 +41,6 @@ const ON_ACCENT: Color32 = Color32::from_rgb(42, 8, 16);
 const ACCENT_TEXT: Color32 = Color32::from_rgb(255, 140, 130);
 const WARN: Color32 = Color32::from_rgb(242, 164, 95);
 const GOOD: Color32 = Color32::from_rgb(126, 224, 168);
-const CLOSE_RED: Color32 = Color32::from_rgb(196, 43, 28);
 
 /// Tint over the frosted (blurred) video.
 fn glass() -> Color32 {
@@ -58,19 +57,14 @@ fn faint() -> Color32 {
 }
 
 /// Segoe Fluent Icons code points (same in Segoe MDL2 Assets on Windows 10),
-/// used in menus and window buttons; the deck draws its own stroke icons.
+/// used in menus; the deck and title bar draw their own stroke icons.
 mod ic {
     pub const PLAY: &str = "\u{E768}";
     pub const PAUSE: &str = "\u{E769}";
     pub const STOP: &str = "\u{E71A}";
     pub const PREV: &str = "\u{E892}";
     pub const NEXT: &str = "\u{E893}";
-    pub const UNFULL: &str = "\u{E73F}";
     pub const SETTINGS: &str = "\u{E713}";
-    pub const MIN: &str = "\u{E921}";
-    pub const MAX: &str = "\u{E922}";
-    pub const RESTORE: &str = "\u{E923}";
-    pub const CLOSE: &str = "\u{E8BB}";
     pub const OPEN: &str = "\u{E8E5}";
     pub const FOLDER: &str = "\u{E838}";
     pub const LINK: &str = "\u{E71B}";
@@ -105,6 +99,8 @@ pub struct View {
     pub pos: f64,
     pub duration: f64,
     pub paused: bool,
+    /// Ended and stopped; the play button replays from the start.
+    pub finished: bool,
     pub volume: f32,
     pub muted: bool,
     pub has_audio: bool,
@@ -161,6 +157,10 @@ pub struct View {
     pub spectrum: Vec<f32>,
     pub autoplay: bool,
     pub compare: bool,
+    /// Detected opening range, seconds.
+    pub intro: Option<(f64, f64)>,
+    /// Window height in physical pixels, 0 = the video's native size.
+    pub window_height: u32,
 }
 
 /// How text subtitles look.
@@ -257,6 +257,9 @@ pub enum Action {
     ToggleLockAspect,
     /// Trim the window to the video's shape now.
     FitToVideo,
+    /// Set the window height in physical pixels, 0 = native.
+    SetWindowHeight(u32),
+    SkipIntro,
     ToggleStats,
     Minimize,
     ToggleMaximize,
@@ -675,6 +678,7 @@ enum Ico {
     Captions,
     Back10,
     Fwd30,
+    Replay,
     Volume(u8),
     Muted,
     Sliders,
@@ -683,6 +687,7 @@ enum Ico {
     Unfull,
     Sparkle,
     Film,
+    Skip,
     Close,
 }
 
@@ -729,6 +734,15 @@ fn draw_icon(p: &Painter, icon: Ico, c: Pos2, size: f32, color: Color32) {
             let g = p.layout_no_wrap(label.into(), semibold(7.5 * k), color);
             let c = at(12.0, 12.4);
             p.galley(c - g.mesh_bounds.center().to_vec2(), g, color);
+        }
+        Ico::Replay => {
+            p.add(arc(12.0, 12.0, 9.0, 180.0, -135.0));
+            p.add(line(&[(5.64, 5.64), (3.0, 8.0)]));
+            p.add(line(&[(3.0, 3.0), (3.0, 8.0), (8.0, 8.0)]));
+        }
+        Ico::Skip => {
+            p.add(closed(&[(5.0, 5.5), (15.5, 12.0), (5.0, 18.5)]));
+            p.add(line(&[(19.0, 5.5), (19.0, 18.5)]));
         }
         Ico::Volume(_) | Ico::Muted => {
             let level = if let Ico::Volume(l) = icon { l } else { 0 };
@@ -1015,12 +1029,25 @@ fn file_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     }
 }
 
+fn intro_active(v: &View) -> bool {
+    v.intro.is_some_and(|(s, e)| v.pos >= s && v.pos < e)
+}
+
 fn playback_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     menu_setup(ui);
     let m = v.has_media;
-    let (icon, label) = if v.paused || !m { (ic::PLAY, "Play") } else { (ic::PAUSE, "Pause") };
+    let (icon, label) = if v.finished {
+        (ic::REFRESH, "Replay")
+    } else if v.paused || !m {
+        (ic::PLAY, "Play")
+    } else {
+        (ic::PAUSE, "Pause")
+    };
     if item(ui, icon, label, "Space", m) {
         a.push(Action::TogglePause);
+    }
+    if m && intro_active(v) && item(ui, ic::NEXT, "Skip intro", "", true) {
+        a.push(Action::SkipIntro);
     }
     if item(ui, ic::STOP, "Stop", "S", m) {
         a.push(Action::Stop);
@@ -1250,6 +1277,25 @@ fn audio_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     }
 }
 
+const WINDOW_HEIGHTS: &[u32] = &[0, 720, 1080, 1440, 2160];
+
+pub fn window_size_label(height: u32) -> String {
+    if height == 0 {
+        "Real size".into()
+    } else {
+        format!("{height}p")
+    }
+}
+
+fn window_size_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    menu_heading(ui, "WINDOW SIZE");
+    for h in WINDOW_HEIGHTS {
+        if check(ui, v.window_height == *h, &window_size_label(*h), "", true) {
+            a.push(Action::SetWindowHeight(*h));
+        }
+    }
+}
+
 fn view_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     menu_setup(ui);
     if check(ui, v.fullscreen, "Fullscreen", "F", true) {
@@ -1267,6 +1313,7 @@ fn view_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     if item(ui, "", "Fit window to video", "", v.has_media) {
         a.push(Action::FitToVideo);
     }
+    submenu(ui, "", &format!("Window size · {}", window_size_label(v.window_height)), |ui| window_size_items(ui, v, a));
     ui.separator();
     if check(ui, v.compare, "Compare with original", "B", v.has_media && v.enhance_on) {
         a.push(Action::ToggleCompare);
@@ -1292,9 +1339,18 @@ fn help_menu(ui: &mut egui::Ui, a: &mut Vec<Action>) {
 fn context_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     menu_setup(ui);
     if v.has_media {
-        let (icon, label) = if v.paused { (ic::PLAY, "Play") } else { (ic::PAUSE, "Pause") };
+        let (icon, label) = if v.finished {
+            (ic::REFRESH, "Replay")
+        } else if v.paused {
+            (ic::PLAY, "Play")
+        } else {
+            (ic::PAUSE, "Pause")
+        };
         if item(ui, icon, label, "Space", true) {
             a.push(Action::TogglePause);
+        }
+        if intro_active(v) && item(ui, ic::NEXT, "Skip intro", "", true) {
+            a.push(Action::SkipIntro);
         }
         if !v.chapters.is_empty() {
             submenu(ui, ic::BOOKMARK, "Jump to chapter", |ui| chapter_items(ui, v, a));
@@ -1337,6 +1393,7 @@ fn context_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     if item(ui, "", "Fit window to video", "", v.has_media) {
         a.push(Action::FitToVideo);
     }
+    submenu(ui, "", &format!("Window size · {}", window_size_label(v.window_height)), |ui| window_size_items(ui, v, a));
     if check(ui, v.on_top, "Always on top", "T", true) {
         a.push(Action::ToggleOnTop);
     }
@@ -1630,6 +1687,9 @@ impl Ui {
                 }
             });
         }
+        if v.has_media && !v.mini && intro_active(v) {
+            self.skip_intro_button(ui, deck, a);
+        }
         if v.has_media && alpha < 0.99 && v.duration > 0.0 {
             // immersive: a hairline of progress
             let p = ui.painter();
@@ -1738,6 +1798,12 @@ impl Ui {
         }
         let p = ui.painter().clone();
 
+        // macOS-style traffic lights at the top right, in the window-button slots.
+        let lights: &[(u8, &str)] = if fs {
+            &[(2, "Exit fullscreen"), (0, "Close")]
+        } else {
+            &[(1, "Minimize"), (2, if v.maximized { "Restore" } else { "Maximize" }), (0, "Close")]
+        };
         let buttons_w = if fs { 2.0 * 46.0 } else { 3.0 * 46.0 };
         let compact = bar.width() < 640.0;
         let mut used_right = bar.left() + 8.0;
@@ -1767,7 +1833,49 @@ impl Ui {
                 .inner;
         }
 
-        // file name, centred in the free space between menus and buttons
+        // window buttons: red close, yellow minimize, green maximize/fullscreen
+        const LIGHT_SALTS: [&str; 3] = ["w_close", "w_min", "w_max"];
+        const LIGHT_COLORS: [Color32; 3] = [
+            Color32::from_rgb(255, 95, 86),
+            Color32::from_rgb(254, 188, 46),
+            Color32::from_rgb(40, 200, 64),
+        ];
+        let n = lights.len() as f32;
+        for (i, &(kind, tip)) in lights.iter().enumerate() {
+            let x = bar.right() - 23.0 - (n - 1.0 - i as f32) * 24.0;
+            let rect = Rect::from_center_size(Pos2::new(x, bar.center().y), Vec2::splat(26.0));
+            let r = ui.interact(rect, id(LIGHT_SALTS[kind as usize]), Sense::click()).on_hover_text(tip);
+            let p = ui.painter();
+            let base = LIGHT_COLORS[kind as usize];
+            p.circle_filled(rect.center(), 6.5, if r.hovered() { mix(base, Color32::WHITE, 0.14) } else { base });
+            if r.hovered() {
+                let c = rect.center();
+                let st = Stroke::new(1.4, Color32::from_rgba_unmultiplied(45, 25, 20, 190));
+                match kind {
+                    0 => {
+                        p.line_segment([c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)], st);
+                        p.line_segment([c + Vec2::new(3.0, -3.0), c + Vec2::new(-3.0, 3.0)], st);
+                    }
+                    1 => {
+                        p.line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(3.5, 0.0)], st);
+                    }
+                    _ => {
+                        p.line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(3.5, 0.0)], st);
+                        p.line_segment([c + Vec2::new(0.0, -3.5), c + Vec2::new(0.0, 3.5)], st);
+                    }
+                }
+            }
+            if r.clicked() {
+                match kind {
+                    0 => a.push(Action::Quit),
+                    1 => a.push(Action::Minimize),
+                    _ if fs => a.push(Action::ToggleFullscreen),
+                    _ => a.push(Action::ToggleMaximize),
+                }
+            }
+        }
+
+        // file name, centred in the free space between menus and the buttons
         let free = Rect::from_min_max(Pos2::new(used_right + 16.0, bar.top()), Pos2::new(bar.right() - buttons_w - 16.0, bar.bottom()));
         if free.width() > 60.0 {
             let name = if v.has_media { v.name.as_str() } else { "Motio" };
@@ -1776,34 +1884,23 @@ impl Ui {
             p.galley(Pos2::new(x, bar.center().y - g.size().y / 2.0), g, white(0.66));
         }
 
-        // window buttons (Windows 11 metrics: 46 px wide, 10 pt glyphs)
-        let mut x = bar.right() - 46.0;
-        let mut btn = |ui: &mut egui::Ui, icon: &str, salt: &str, danger: bool| {
-            let rect = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(46.0, TITLE_H));
-            x -= 46.0;
-            let r = ui.interact(rect, id(salt), Sense::click());
-            let p = ui.painter();
-            if r.hovered() {
-                let fill = if danger { CLOSE_RED } else { white(if r.is_pointer_button_down_on() { 0.1 } else { 0.07 }) };
-                p.rect_filled(rect, 0.0, fill);
-            }
-            p.text(rect.center(), Align2::CENTER_CENTER, icon, icons(10.0), if r.hovered() { Color32::WHITE } else { white(0.86) });
-            r.clicked()
-        };
-        if btn(ui, ic::CLOSE, "w_close", true) {
-            a.push(Action::Quit);
-        }
-        if fs {
-            if btn(ui, ic::UNFULL, "w_unfull", false) {
-                a.push(Action::ToggleFullscreen);
-            }
-        } else {
-            if btn(ui, if v.maximized { ic::RESTORE } else { ic::MAX }, "w_max", false) {
-                a.push(Action::ToggleMaximize);
-            }
-            if btn(ui, ic::MIN, "w_min", false) {
-                a.push(Action::Minimize);
-            }
+    }
+
+    /// Always visible while the opening plays, even when the controls are hidden.
+    fn skip_intro_button(&mut self, ui: &mut egui::Ui, deck: Rect, a: &mut Vec<Action>) {
+        let rect = Rect::from_min_size(Pos2::new(deck.right() - 124.0, deck.top() - 46.0), Vec2::new(122.0, 36.0));
+        let r = hit(ui, rect, "skip_intro");
+        let hov = ui.ctx().animate_bool_with_time(r.id, r.hovered(), 0.12);
+        let p = ui.painter();
+        p.rect(rect, CornerRadius::same(18), white(0.13 + 0.07 * hov), Stroke::new(1.0, white(0.2 + 0.1 * hov)), StrokeKind::Inside);
+        let fg = Color32::WHITE;
+        let g = p.layout_no_wrap("Skip intro".to_string(), medium(13.5), fg);
+        let (icon_w, gap) = (16.0, 7.0);
+        let left = rect.center().x - (icon_w + gap + g.size().x) / 2.0;
+        draw_icon(p, Ico::Skip, Pos2::new(left + icon_w / 2.0, rect.center().y), 16.0, fg);
+        place(p, g, left + icon_w + gap, rect.center().y, fg);
+        if r.clicked() {
+            a.push(Action::SkipIntro);
         }
     }
 
@@ -1861,7 +1958,11 @@ impl Ui {
         let mut x = deck.left() - 8.0;
         let r = hit(ui, sq(x), "d_play");
         let c = if r.hovered() { Color32::WHITE } else { white(0.92) };
-        play_glyph(&p, sq(x).center(), 17.0, !v.paused, c);
+        if v.finished {
+            draw_icon(&p, Ico::Replay, sq(x).center(), 18.0, c);
+        } else {
+            play_glyph(&p, sq(x).center(), 17.0, !v.paused, c);
+        }
         if r.clicked() {
             a.push(Action::TogglePause);
         }
