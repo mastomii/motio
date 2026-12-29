@@ -14,9 +14,10 @@ struct Params {
     g: [f32; 4],
     b: [f32; 4],
     range: [f32; 4],
+    transform: [f32; 4],
 }
 
-fn params_for(bt709: bool, full_range: bool) -> Params {
+fn params_for(bt709: bool, full_range: bool, geometry: Option<crate::geometry::Geometry>) -> Params {
     // Y'CbCr -> R'G'B' (Y, Cb, Cr already centred)
     let (r, g, b) = if bt709 {
         ([1.0, 0.0, 1.5748], [1.0, -0.187_324, -0.468_124], [1.0, 1.8556, 0.0])
@@ -29,7 +30,8 @@ fn params_for(bt709: bool, full_range: bool) -> Params {
         [255.0 / 219.0, 16.0 / 255.0, 255.0 / 224.0, 0.0]
     };
     let v = |a: [f32; 3]| [a[0], a[1], a[2], 0.0];
-    Params { r: v(r), g: v(g), b: v(b), range }
+    let transform = geometry.map_or([1.0, 0.0, 0.0, 1.0], |g| g.matrix());
+    Params { r: v(r), g: v(g), b: v(b), range, transform }
 }
 
 /// Largest size with the video's aspect ratio that fits in `win`, in whole
@@ -57,7 +59,7 @@ struct BlurTargets {
 
 /// One frosted region: x, y, w, h (physical px), corner radius (px), opacity.
 pub type BlurRegion = [f32; 6];
-const MAX_REGIONS: usize = 16;
+const MAX_REGIONS: usize = 18; // Two optional ambient margins and up to 16 UI regions.
 const BLUR_DIV: u32 = 8;
 
 #[repr(C)]
@@ -67,11 +69,36 @@ struct CompUniform {
     regions: [[f32; 8]; MAX_REGIONS],
 }
 
+/// Use the same small blurred frame as the glass UI. Only shade the two
+/// unused margins, ignoring the one-pixel slivers from NV12 rounding.
+fn ambient_margins(
+    (ax, ay, aw, ah): (u32, u32, u32, u32),
+    (x, y, w, h): (f32, f32, f32, f32),
+) -> Option<[[f32; 8]; 2]> {
+    let (ax, ay, aw, ah) = (ax as f32, ay as f32, aw as f32, ah as f32);
+    let inset = w.min(h) * 0.09;
+    if x - ax >= 2.0 {
+        Some([
+            [ax, ay, x - ax, ah, inset, 0.26, 1.0, 0.0],
+            [x + w, ay, ax + aw - x - w, ah, inset, 0.26, -1.0, 0.0],
+        ])
+    } else if y - ay >= 2.0 {
+        Some([
+            [ax, ay, aw, y - ay, inset, 0.26, 0.0, 1.0],
+            [ax, y + h, aw, ay + ah - y - h, inset, 0.26, 0.0, -1.0],
+        ])
+    } else {
+        None
+    }
+}
+
 struct Planes {
     width: u32,
     height: u32,
     y: wgpu::Texture,
     uv: wgpu::Texture,
+    y_view: wgpu::TextureView,
+    uv_view: wgpu::TextureView,
     bind: wgpu::BindGroup,
 }
 
@@ -79,12 +106,7 @@ struct Planes {
 struct Source {
     /// The picture's luma: what it is known by.
     key: Arc<Vec<u8>>,
-    width: u32,
-    height: u32,
-    y: wgpu::Texture,
-    uv: wgpu::Texture,
-    y_view: wgpu::TextureView,
-    uv_view: wgpu::TextureView,
+    planes: Planes,
     /// When it was last asked for (a counter).
     used: u64,
 }
@@ -105,6 +127,7 @@ const SOURCES: usize = 3;
 
 pub struct Renderer {
     pub window: Arc<Window>,
+    pub suspended: bool,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -113,7 +136,8 @@ pub struct Renderer {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
-    planes: Option<Planes>,
+    warp_planes: Option<Planes>,
+    active_source: Option<usize>,
     // in-betweens (see warp.wgsl)
     warp_layout: wgpu::BindGroupLayout,
     warp_y: wgpu::RenderPipeline,
@@ -123,6 +147,7 @@ pub struct Renderer {
     tick: u64,
     /// Where the video goes (physical px: x, y, w, h); None = whole window.
     video_rect: Option<(u32, u32, u32, u32)>,
+    geometry: Option<crate::geometry::Geometry>,
     params: (bool, bool),
     pub adapter_name: String,
     // frosted glass
@@ -196,7 +221,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -243,7 +268,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params_for(true, false)));
+        queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&params_for(true, false, None)));
 
         // ---- in-betweens: two source pictures, flow and mask → the shown planes
         let warp_sh = device.create_shader_module(wgpu::include_wgsl!("warp.wgsl"));
@@ -375,6 +400,7 @@ impl Renderer {
 
         Ok(Self {
             window,
+            suspended: false,
             surface,
             device,
             queue,
@@ -383,7 +409,8 @@ impl Renderer {
             layout,
             sampler,
             uniform,
-            planes: None,
+            warp_planes: None,
+            active_source: None,
             warp_layout,
             warp_y,
             warp_uv,
@@ -391,6 +418,7 @@ impl Renderer {
             motion: None,
             tick: 0,
             video_rect: None,
+            geometry: None,
             params: (true, false),
             adapter_name,
             pipe_small,
@@ -414,27 +442,32 @@ impl Renderer {
     }
 
     pub fn upload(&mut self, f: &VideoFrame) {
-        let need_new = match &self.planes {
-            Some(p) => p.width != f.width || p.height != f.height,
-            None => true,
-        };
-        if need_new {
-            self.planes = Some(self.make_planes(f.width, f.height));
+        if self.suspended {
+            return;
         }
         if self.params != (f.bt709, f.full_range) {
             self.params = (f.bt709, f.full_range);
             self.queue
-                .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params_for(f.bt709, f.full_range)));
+                .write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params_for(f.bt709, f.full_range, self.geometry)));
         }
-        if let Some(warp) = f.warp.clone() {
-            self.warp(f, &warp);
-            return;
+        if let Some(warp) = &f.warp {
+            self.active_source = None;
+            if self.warp_planes.as_ref().is_none_or(|p| p.width != f.width || p.height != f.height) {
+                self.warp_planes = Some(self.make_planes(f.width, f.height, true));
+            }
+            self.warp(f, warp);
+        } else {
+            // A real picture can also be an input to multiple RIFE warps.
+            // Present the cached texture directly, including on paused frames.
+            self.active_source = Some(self.source(&f.y, &f.uv, f.width, f.height));
         }
-        let p = self.planes.as_ref().unwrap();
-        let cw = (f.width + 1) / 2;
-        let ch = (f.height + 1) / 2;
-        self.write(&p.y, &f.y, f.width, f.width, f.height);
-        self.write(&p.uv, &f.uv, cw * 2, cw, ch);
+    }
+
+    fn current_planes(&self) -> Option<&Planes> {
+        match self.active_source {
+            Some(i) => Some(&self.sources[i].planes),
+            None => self.warp_planes.as_ref(),
+        }
     }
 
     fn write(&self, tex: &wgpu::Texture, data: &[u8], bytes_per_row: u32, w: u32, h: u32) {
@@ -468,19 +501,18 @@ impl Renderer {
             self.sources[i].used = self.tick;
             return i;
         }
-        self.sources.retain(|s| s.width == width && s.height == height);
+        self.sources.retain(|s| s.planes.width == width && s.planes.height == height);
         let (cw, ch) = ((width + 1) / 2, (height + 1) / 2);
-        let i = if self.sources.len() < SOURCES {
-            let yt = self.texture(width, height, wgpu::TextureFormat::R8Unorm, false);
-            let uvt = self.texture(cw, ch, wgpu::TextureFormat::Rg8Unorm, false);
-            let (y_view, uv_view) = (yt.create_view(&Default::default()), uvt.create_view(&Default::default()));
-            self.sources.push(Source { key: y.clone(), width, height, y: yt, uv: uvt, y_view, uv_view, used: 0 });
+        let limit = if self.warp_planes.is_some() { SOURCES } else { 1 };
+        let i = if self.sources.len() < limit {
+            let planes = self.make_planes(width, height, false);
+            self.sources.push(Source { key: y.clone(), planes, used: 0 });
             self.sources.len() - 1
         } else {
             (0..self.sources.len()).min_by_key(|&i| self.sources[i].used).unwrap()
         };
-        self.write(&self.sources[i].y, y, width, width, height);
-        self.write(&self.sources[i].uv, uv, cw * 2, cw, ch);
+        self.write(&self.sources[i].planes.y, y, width, width, height);
+        self.write(&self.sources[i].planes.uv, uv, cw * 2, cw, ch);
         self.sources[i].key = y.clone();
         self.sources[i].used = self.tick;
         i
@@ -499,7 +531,7 @@ impl Renderer {
         let m = self.motion.as_ref().unwrap();
         self.write(&m.flow, bytemuck::cast_slice(&warp.flow), warp.w * 8, warp.w, warp.h);
         self.write(&m.mask, &warp.mask, warp.w, warp.w, warp.h);
-        let (sa, sb) = (&self.sources[a], &self.sources[b]);
+        let (sa, sb) = (&self.sources[a].planes, &self.sources[b].planes);
         let views = [&sa.y_view, &sa.uv_view, &sb.y_view, &sb.uv_view, &m.flow_view, &m.mask_view];
         let mut entries: Vec<_> = views
             .iter()
@@ -508,14 +540,13 @@ impl Renderer {
             .collect();
         entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.sampler) });
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.warp_layout, entries: &entries });
-        let p = self.planes.as_ref().unwrap();
+        let p = self.warp_planes.as_ref().unwrap();
         let mut enc = self.device.create_command_encoder(&Default::default());
-        for (tex, pipe) in [(&p.y, &self.warp_y), (&p.uv, &self.warp_uv)] {
-            let view = tex.create_view(&Default::default());
+        for (view, pipe) in [(&p.y_view, &self.warp_y), (&p.uv_view, &self.warp_uv)] {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("warp"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
@@ -529,9 +560,9 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
-    fn make_planes(&self, width: u32, height: u32) -> Planes {
-        let y = self.texture(width, height, wgpu::TextureFormat::R8Unorm, true);
-        let uv = self.texture((width + 1) / 2, (height + 1) / 2, wgpu::TextureFormat::Rg8Unorm, true);
+    fn make_planes(&self, width: u32, height: u32, target: bool) -> Planes {
+        let y = self.texture(width, height, wgpu::TextureFormat::R8Unorm, target);
+        let uv = self.texture((width + 1) / 2, (height + 1) / 2, wgpu::TextureFormat::Rg8Unorm, target);
         let yv = y.create_view(&Default::default());
         let uvv = uv.create_view(&Default::default());
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -544,7 +575,7 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 3, resource: self.uniform.as_entire_binding() },
             ],
         });
-        Planes { width, height, y, uv, bind }
+        Planes { width, height, y, uv, y_view: yv, uv_view: uvv, bind }
     }
 
     /// Blur targets for the current window size (made on first use / resize).
@@ -591,7 +622,7 @@ impl Renderer {
         let (sw, sh) = (self.config.width, self.config.height);
         let (ax, ay, aw, ah) = self.video_rect.unwrap_or((0, 0, sw, sh));
         let (aw, ah) = (aw.min(sw.saturating_sub(ax)), ah.min(sh.saturating_sub(ay)));
-        let (w, h) = fit((aw, ah), (p.width, p.height));
+        let (w, h) = fit((aw, ah), self.geometry.map_or((p.width, p.height), |g| g.size()));
         let (x, y) = (ax + (aw - w.min(aw)) / 2, ay + (ah - h.min(ah)) / 2);
         (w > 0 && h > 0).then(|| {
             let d = div as f32;
@@ -599,12 +630,23 @@ impl Renderer {
         })
     }
 
+    pub fn set_geometry(&mut self, geometry: crate::geometry::Geometry) {
+        if self.geometry != Some(geometry) {
+            self.geometry = Some(geometry);
+            let params = params_for(self.params.0, self.params.1, self.geometry);
+            self.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
+        }
+    }
+
     pub fn set_video_rect(&mut self, r: (u32, u32, u32, u32)) {
         self.video_rect = Some(r);
     }
 
     pub fn clear(&mut self) {
-        self.planes = None;
+        self.warp_planes = None;
+        self.active_source = None;
+        self.sources.clear();
+        self.motion = None;
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -618,7 +660,7 @@ impl Renderer {
     }
 
     /// Draw the current video frame, then the UI overlay on top, and present.
-    pub fn render(&mut self, overlay: Option<&mut crate::ui::Ui>) {
+    pub fn render(&mut self, overlay: Option<&mut crate::ui::Ui>, ambient: bool) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
             _ => {
@@ -631,21 +673,30 @@ impl Renderer {
 
         // frosted glass under the floating UI
         let mut regions: Vec<BlurRegion> = overlay.as_ref().map(|u| u.blur_regions()).unwrap_or_default();
-        regions.truncate(MAX_REGIONS);
-        if self.planes.is_none() {
+        regions.truncate(MAX_REGIONS - 2);
+        if self.current_planes().is_none() {
             regions.clear();
         }
-        if !regions.is_empty() {
-            let vp = self.video_viewport(self.planes.as_ref().unwrap(), BLUR_DIV);
+        let margins = self.current_planes().filter(|_| ambient).and_then(|p| {
+            let area = self.video_rect.unwrap_or((0, 0, self.config.width, self.config.height));
+            ambient_margins(area, self.video_viewport(p, 1)?)
+        });
+        let offset = if margins.is_some() { 2 } else { 0 };
+        let count = regions.len() + offset;
+        if count > 0 {
+            let vp = self.video_viewport(self.current_planes().unwrap(), BLUR_DIV);
             self.blur_targets();
             let (sw, sh) = (self.config.width as f32, self.config.height as f32);
             let mut u = CompUniform { screen: [sw, sh, 0.0, 0.0], regions: [[0.0; 8]; MAX_REGIONS] };
+            if let Some(margins) = margins {
+                u.regions[..2].copy_from_slice(&margins);
+            }
             for (i, r) in regions.iter().enumerate() {
-                u.regions[i] = [r[0], r[1], r[2], r[3], r[4], r[5], 0.0, 0.0];
+                u.regions[i + offset] = [r[0], r[1], r[2], r[3], r[4], r[5], 0.0, 0.0];
             }
             self.queue.write_buffer(&self.uni_comp, 0, bytemuck::bytes_of(&u));
             let b = self.blur.as_ref().unwrap();
-            let p = self.planes.as_ref().unwrap();
+            let p = self.current_planes().unwrap();
             fn target<'e>(enc: &'e mut wgpu::CommandEncoder, view: &wgpu::TextureView, label: &str) -> wgpu::RenderPass<'e> {
                 enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
@@ -687,13 +738,13 @@ impl Renderer {
                 })],
                 ..Default::default()
             });
-            if let Some(p) = &self.planes {
+            if let Some(p) = self.current_planes() {
                 // Letterbox on whole pixels: when libplacebo already scaled the frame
                 // to this exact size, the draw is a 1:1 copy with no resampling.
                 let (sw, sh) = (self.config.width, self.config.height);
                 let (ax, ay, aw, ah) = self.video_rect.unwrap_or((0, 0, sw, sh));
                 let (aw, ah) = (aw.min(sw.saturating_sub(ax)), ah.min(sh.saturating_sub(ay)));
-                let (w, h) = fit((aw, ah), (p.width, p.height));
+                let (w, h) = fit((aw, ah), self.geometry.map_or((p.width, p.height), |g| g.size()));
                 let (x, y) = (ax + (aw - w.min(aw)) / 2, ay + (ah - h.min(ah)) / 2);
                 if w > 0 && h > 0 {
                     pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
@@ -702,12 +753,12 @@ impl Renderer {
                     pass.draw(0..3, 0..1);
                 }
             }
-            if !regions.is_empty() {
+            if count > 0 {
                 if let Some(b) = &self.blur {
                     pass.set_viewport(0.0, 0.0, self.config.width as f32, self.config.height as f32, 0.0, 1.0);
                     pass.set_pipeline(&self.pipe_comp);
                     pass.set_bind_group(0, &b.comp, &[]);
-                    pass.draw(0..6, 0..regions.len() as u32);
+                    pass.draw(0..6, 0..count as u32);
                 }
             }
         }
@@ -717,5 +768,24 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         self.window.pre_present_notify();
         self.queue.present(frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambient_only_covers_unused_margins() {
+        let area = (0, 0, 1921, 1081);
+        assert!(ambient_margins(area, (0., 0., 1920., 1080.)).is_none());
+        let [left, right] = ambient_margins(area, (240., 0., 1440., 1080.)).unwrap();
+        assert_eq!(&left[..4], &[0., 0., 240., 1081.]);
+        assert_eq!(&right[..4], &[1680., 0., 241., 1081.]);
+        assert_eq!(left[6], -right[6]);
+        let [top, bottom] = ambient_margins(area, (0., 140., 1920., 800.)).unwrap();
+        assert_eq!(&top[..4], &[0., 0., 1921., 140.]);
+        assert_eq!(&bottom[..4], &[0., 940., 1921., 141.]);
+        assert_eq!(top[7], -bottom[7]);
     }
 }

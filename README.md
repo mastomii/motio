@@ -4,7 +4,7 @@
 
 # Motio
 
-**A fast, GPU-first video player for Windows that plays everything at 60 fps.**
+**A GPU-first video player for Windows with real-time frame interpolation.**
 
 **[Download](#download)** &nbsp;·&nbsp; **[Features](#features)** &nbsp;·&nbsp; **[Screenshots](#screenshots)** &nbsp;·&nbsp; **[Shortcuts](#keyboard-shortcuts)** &nbsp;·&nbsp; **[Build](#building-from-source)**
 
@@ -17,10 +17,9 @@
 <br />
 
 Motio is one Rust program built on [FFmpeg](https://ffmpeg.org), [wgpu](https://wgpu.rs) and
-[egui](https://github.com/emilk/egui). Films are made at 24 frames per second; Motio fills in the
-frames between them in real time with the [RIFE](https://github.com/hzwer/Practical-RIFE) neural
-network, so pans and motion look as smooth as your display allows, even for 4K HDR. Everything it
-needs ships with it: no codec packs, no FFmpeg install, no runtime to set up.
+[egui](https://github.com/emilk/egui). It uses the [RIFE](https://github.com/hzwer/Practical-RIFE)
+neural network to generate frames between the originals, for example when watching a 24 fps
+film on a 60 Hz display. The codecs, runtime and model ship with the player.
 
 https://github.com/user-attachments/assets/0af4aa6f-d82a-4246-bcd5-5086b78ff963
 
@@ -34,27 +33,27 @@ Footage: <i>Big Buck Bunny</i> © Blender Foundation, <a href="https://peach.ble
 
 ## Features
 
-- **Real-time frame interpolation** - RIFE v4.26 on the GPU through ONNX Runtime and DirectML.
-  The network only works out the motion on a small copy of each frame; the in-between frames are
-  then built at full resolution in a shader, so they stay as sharp as the real ones. Scene cuts
-  show real frames instead of a blend. Plays at your display's refresh rate or a rate you pick.
-  NVIDIA Optical Flow (`fruc_vulkan`) takes over if RIFE can't load.
-- **Hardware decoding** - Vulkan Video decoding of H.264, HEVC, AV1 and more, with HDR10 tone
-  mapped to your SDR display.
-- **Enhancement** - high-quality GPU scaling (EWA Lanczos and friends), debanding, adaptive
-  sharpening and picture presets (Natural, Vivid, Cinema, Bright, Soft), with brightness,
-  contrast, saturation, gamma and hue. Press **B** to compare with the original.
-- **Sound** - a 10-band equalizer with presets, dialogue boost, night mode, a volume leveler and
-  virtual surround, all applied live, with a spectrum of what you hear.
-- **Subtitles** - embedded and external SRT, ASS, VTT and PGS, with your own font, size, colour,
-  outline and position, a delay control, and **auto-sync** that lines a subtitle file up with the
-  speech.
-- **Made for watching** - resume where you left off, the next file in the folder plays on its own,
-  TV episode intros are detected automatically so a **Skip intro** button appears during them,
-  and replay starts the video over when it finishes. Pick a window size (Real size, 720p, 1080p,
-  1440p or 2160p) from the view or right-click menu, keep playback speed with pitch kept, choose
-  audio and subtitle tracks, keep the video's shape when you resize it, use a mini player, stay
-  always on top, take screenshots and open URLs. The title bar uses macOS-style window buttons.
+- **Library** - browse Recently added, Watchlist and Collections, search by title or year,
+  and play a version, episode or chapter. Metadata lookup is local by default.
+- **Playlists** - open a video to browse its folder in natural order (episode 2 before 10).
+  Select several files or drop a folder to build a playlist. Add or remove items, shuffle,
+  repeat one file or repeat the whole list.
+- **Playback** - resume local videos, skip detected intros, jump to chapters or saved bookmarks,
+  loop a section and step through frames. Open URLs, change speed with pitch preserved, take
+  screenshots or switch to the always-on-top mini player.
+- **Frame interpolation** - RIFE v4.26 estimates motion on smaller frames through ONNX Runtime
+  and DirectML. A shader builds the intermediate frames at full size. Detected scene cuts use
+  the original frames.
+- **Video** - Vulkan Video decoding for supported formats, automatic deinterlacing, HDR10 and HLG
+  tone mapping to SDR, GPU scaling, rotation, zoom and crop. **Natural** starts with neutral
+  colours, sharpening and debanding off. Try **Vivid**, **Cinema**, **Bright** or **Soft**,
+  then press **B** to compare with the original.
+- **Sound** - start with **Original** or choose **Cinema**, **Dialogue**, **Night** or **Music**.
+  Adjust the 10-band equalizer, dialogue boost, volume leveler and virtual surround. Bypass
+  effects to compare, choose an output device or adjust audio delay by up to ±2 seconds.
+- **Tracks** - set preferred audio and subtitle languages, including **Off** and **Forced only**
+  for subtitles. Adjust subtitle styling and delay or use **Sync to audio** with a complete
+  subtitle file and an audio track. Supported formats include SRT, ASS, VTT and PGS.
 - **Standalone** - FFmpeg 9.1, ONNX Runtime and the model are bundled and the C runtime is linked
   statically. Nothing to install besides a GPU driver.
 
@@ -93,11 +92,8 @@ Get the latest build from [Releases](https://github.com/mastomii/motio/releases)
 ### Requirements
 
 - Windows 10 or 11, 64-bit.
-- A GPU whose driver supports Vulkan Video decoding (current NVIDIA, AMD and Intel drivers do).
-  Interpolation and enhancement use it; without it Motio still plays, decoding on the CPU.
-- Frame interpolation of 4K video is demanding. It was developed and measured on an NVIDIA
-  RTX 3090, where RIFE takes about 9 ms per frame at 4K; slower GPUs drop to a smaller network
-  automatically. Reports from other hardware are welcome.
+- Interpolation and enhancement require a compatible Vulkan GPU and driver. Motio can fall back
+  to CPU decoding when Vulkan Video cannot decode the source format.
 
 ## Using Motio
 
@@ -111,9 +107,84 @@ motio.exe video.mkv --no-interp    # play the source frame rate
 motio.exe video.mkv --no-enhance   # skip GPU scaling and enhancement
 ```
 
-Move the mouse to show the controls; they hide again on their own. Right-click the video for the
-menu (including **Window size** presets), double-click for fullscreen, and use the mouse wheel for
-volume (5% a notch). Settings live in `%APPDATA%\Motio\motio.ini`.
+Move the mouse to show the controls. Right-click for playback shortcuts, double-click for
+fullscreen and scroll for volume (5% a notch). Open **Settings** with the sliders button
+at the top right or **Ctrl+P**. In narrow windows, **Menu** contains File, Playback, View
+and Help. Motio uses `motio.ini` next to `motio.exe` if present, otherwise
+`%APPDATA%\Motio\motio.ini`.
+
+### Creating a library
+
+Open **Library** from Home or the **File** menu. Choose **Create library**, pick **Movies**
+or **Series / TV Shows**, then select a local folder or mapped drive. Repeat for other
+folders. Use the folder selector to switch libraries.
+
+- **Movies** groups files such as `Film (2024) - 1080p.mkv` and `Film (2024) - 4K.mkv`
+  in the same folder. Open the poster to choose a version.
+- **Series / TV Shows** recognises layouts such as `Show/Season 01/S01E02.mkv`.
+  Select a season and episode to start playback. Chapters appear when embedded in the file.
+
+Hover over a poster for a short silent preview. Open a title to see the available version,
+video and audio formats, or add it to **Watchlist**. Collections come from the movie NFO
+`<set>` or `<set><name>` field. Rows with no titles stay hidden.
+
+Motio reads local NFO metadata, `poster.jpg`, `fanart.jpg` and episode images such as
+`S01E02-thumb.jpg`. For missing artwork, it compares up to three frames from the video.
+Library snapshots and generated stills are cached in `%LOCALAPPDATA%\Motio\Cache`.
+On restart, cached titles appear while a worker checks directory entries and reads changed
+NFO files. Use **••• → Refresh library** after changing files during a session.
+**Remove library** disconnects the folder and leaves its files in place.
+
+For optional online artwork and metadata, open **Settings → Library** and save a
+[TMDB API key or read access token](https://developer.themoviedb.org/docs/authentication-application).
+Motio looks up missing data by title and year, preserves local artwork and metadata,
+and caches matches. **Replace** and **Remove** take effect without restarting.
+
+Windows protects the saved credential for your account in `%LOCALAPPDATA%\Motio\tmdb.dpapi`.
+It stays out of the portable folder. If you remove the saved credential, Motio falls back to
+`MOTIO_TMDB_TOKEN` when set. Unset that variable and restart to return to local-only mode.
+
+### Watching without interruptions
+
+- **View → Distraction-free mode** hides routine playback notices, idle progress and the
+  floating intro button. Subtitles, errors and controls remain available.
+- **Settings → Video → Ambient light** uses the colours at the edges of the picture to light unused
+  screen space. **View → Rotate, zoom & crop → Crop → Auto remove black bars** detects
+  stable black borders inside the video. These options are saved independently.
+- Motio remembers audio and subtitle choices and picture and sound presets per series.
+  When autoplay is on, it prepares the next local playlist file in the last five seconds.
+  The decoder still needs to initialise when the file changes.
+
+### Navigating videos
+
+With multiple videos, **Previous** and **Next** appear beside the playback controls.
+Click **Playlist** above the timeline to open the side panel. It shows the file names,
+durations and current video. Select a row to play it or press **Esc** to close the panel.
+**Auto-play next file** is on by default. Turn it off in the playback menu to advance manually.
+The playlist lasts for the session. Local bookmarks survive a restart. Seeking, frame stepping
+and A–B loops require a seekable source.
+
+### Comparing presets
+
+Open **Settings → Video → Picture → Preset**. **Vivid** adds colour and sharpness, **Cinema** darkens
+midtones and reduces saturation, **Bright** lifts midtones, and **Soft** reduces contrast
+and smooths colour bands. Vivid and Soft turn on Enhancement for sharpening and debanding.
+Press **B** to compare with the original picture.
+
+In **Settings → Audio**, select a **Profile** to replace the EQ and effects together.
+**Cinema** brings dialogue forward, **Music** adds warmth, **Dialogue** reduces low-end
+rumble and **Night** reduces sudden volume changes. The **Equalizer** preset changes only
+the ten bands. Use **Bypass audio effects** to compare without losing your settings.
+Reselecting a picture preset or audio profile leaves its comparison mode.
+
+### Interpolation quality
+
+By default Motio targets the display refresh rate. **Auto** starts with a RIFE input width of
+up to 832 pixels, lowers it under load and raises it again when there is room. **Fast**,
+**Balanced** and **Best** cap the width at 512, 640 and 832 pixels respectively.
+
+Interpolation skips late frames and turns off above 1× speed. If RIFE cannot load, Motio tries
+NVIDIA Optical Flow (`fruc_vulkan`) where available. Press **Tab** to check playback statistics.
 
 ### Keyboard shortcuts
 
@@ -122,14 +193,19 @@ volume (5% a notch). Settings live in `%APPDATA%\Motio\motio.ini`.
 | Space | Play, pause | I | Frame interpolation on/off |
 | ← → | Seek 5 s (Ctrl: 30 s) | E | Enhancement on/off |
 | ↑ ↓ | Volume | B | Compare with the original |
-| M | Mute | Ctrl+P | Video settings |
+| M | Mute | Ctrl+P | Settings |
 | [ ] Backspace | Slower, faster, normal speed | Tab | Statistics |
 | C / A | Cycle subtitles / audio tracks | F, F11 | Fullscreen |
 | Z X | Subtitle delay | Ctrl+M | Mini player |
 | Home, S | Go to start, stop | T | Always on top |
-| PgUp PgDn, N | Previous, next file | Ctrl+S | Screenshot |
+| PgUp / PgDn or N | Previous / next file | Ctrl+S | Screenshot |
+| , / . | Step back / forward one frame | Ctrl+G | Go to time |
+| L | Set loop start, end, then clear | Ctrl+B | Add local bookmark |
 | 1 - 9 | Open a recent file | Ctrl+O / Ctrl+U | Open file / URL |
-| F1 | All shortcuts | Esc | Leave fullscreen |
+| Ctrl+W / Ctrl+Q | Close file / quit | Esc | Dismiss menu or leave fullscreen |
+| F1 | Show shortcuts | | |
+
+Media keys also work while the player has focus.
 
 ## How it works
 
@@ -144,11 +220,11 @@ demux ─▶ audio: decode ─▶ resample ─▶ effects ─▶ WASAPI         
   interpolation stage and `src/warp.wgsl` the full-size warp; `src/render.rs` presents frames.
 - `src/audio.rs` and `src/dsp.rs` play the sound and run the equalizer and effects;
   `src/subs.rs` and `src/sync.rs` handle subtitles and auto-sync; `src/ui.rs` is the interface.
-- If a GPU stage fails, Motio steps down by itself: without enhancement, then without
-  interpolation.
+- If a GPU stage fails to start, Motio retries with enhancement or interpolation disabled,
+  keeping the other stage active where possible.
 
 Environment variables for testing: `MOTIO_INTERP=fruc` (use NVIDIA Optical Flow),
-`MOTIO_RIFE_W=<px>` (RIFE network width, default 832), `MOTIO_TITLE_STATS=1` (statistics in the
+`MOTIO_RIFE_W=<px>` (override the RIFE width cap), `MOTIO_TITLE_STATS=1` (statistics in the
 window title) and `RUST_LOG=motio=debug` (logs to stderr).
 
 ## Building from source
@@ -175,7 +251,7 @@ To build the installer and the portable zip as the release does (needs
 powershell -ExecutionPolicy Bypass -File packaging\package.ps1
 ```
 
-Pushing a tag such as `v0.2.0` runs the same build on GitHub Actions and puts both downloads in
+Pushing a tag such as `v0.3.0` runs the same build on GitHub Actions and puts both downloads in
 a draft release.
 
 ## License

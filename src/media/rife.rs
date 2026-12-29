@@ -13,12 +13,12 @@
 //! source pictures where one is due (or across a cut), [`Warp`]s in between.
 //!
 //! Needs `onnxruntime.dll`, `DirectML.dll` and the model next to the
-//! executable (`vendor/rife`); without them, or on any error, the caller falls
-//! back to the optical-flow interpolator.
+//! executable (`vendor/rife`). Setup failures use optical flow. A failed
+//! inference during playback leaves the output graph playing source pictures.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use ort::environment::Environment;
@@ -26,7 +26,7 @@ use ort::session::Session;
 use ort::value::TensorRef;
 
 use super::guard::Cuts;
-use super::VideoFrame;
+use super::{Clock, FrucQuality, VideoFrame};
 
 /// The widest picture the network is given.
 ///
@@ -59,6 +59,8 @@ pub struct Warp {
     pub b_uv: Arc<Vec<u8>>,
     /// Where between the two it lies, 0..1.
     pub phase: f32,
+    /// Timestamp of the actual picture selected for pause and comparison.
+    pub source_pts: f64,
     /// Size of `flow` and `mask`.
     pub w: u32,
     pub h: u32,
@@ -127,11 +129,14 @@ impl Net {
         Ok(Self { session, w, h, wp, hp, input: vec![0.0; 7 * wp * hp] })
     }
 
-    /// Sets the two pictures the next runs are about.
-    fn load(&mut self, a: &[f32], b: &[f32]) {
-        let n = self.wp * self.hp;
-        self.input[..3 * n].copy_from_slice(a);
-        self.input[3 * n..6 * n].copy_from_slice(b);
+    /// Keep the most recent RGB picture in the second half of the input.
+    /// Shift it once and write the new picture directly into the tensor.
+    fn load(&mut self, frame: &VideoFrame, advance: bool) {
+        let len = 3 * self.wp * self.hp;
+        if advance {
+            self.input.copy_within(len..2 * len, 0);
+        }
+        prepare(frame, self.w, self.h, self.wp, self.hp, &mut self.input[len..2 * len]);
     }
 
     /// The motion for the moment `t` (0..1) between the loaded pictures, and
@@ -202,10 +207,15 @@ fn f16(x: f32) -> u16 {
 /// A source picture and what was made of it.
 struct Src {
     frame: VideoFrame,
-    /// Planar RGB 0..1 at the network's padded size.
-    rgb: Vec<f32>,
     /// Luma thumbnail for the cut detector.
     thumb: Vec<u8>,
+}
+
+// Exact repeats occur in animation, stills and frame rate conversions. A
+// thumbnail match alone would miss subtle motion or a change in colour.
+fn same_picture(a: &VideoFrame, b: &VideoFrame) -> bool {
+    a.width == b.width && a.height == b.height && a.bt709 == b.bt709 && a.full_range == b.full_range
+        && a.y == b.y && a.uv == b.uv
 }
 
 #[derive(Default)]
@@ -213,6 +223,7 @@ struct Stats {
     made: u32,
     real: u32,
     held: u32,
+    late: u32,
     net_ms: f64,
     all_ms: f64,
     pictures: u32,
@@ -226,30 +237,101 @@ pub(super) struct Rife {
     size: (usize, usize),
     /// Output rate, frames per second of media time.
     fps: f64,
+    /// Wall-clock target for measuring the cost at any playback speed.
+    display_fps: f64,
+    auto: bool,
+    cap: usize,
+    light_windows: u8,
+    resizing: Option<std::thread::JoinHandle<Result<Net>>>,
+    retry_at: Option<Instant>,
     prev: Option<Src>,
     /// Time of the next frame to put out.
     next: f64,
     cuts: Cuts,
     thumb_h: usize,
-    failed: bool,
+    pub(super) fallback: Option<&'static str>,
+    /// Unreported counts since the worker last collected statistics.
+    pub(super) held: u64,
+    pub(super) skipped: u64,
     stats: Stats,
 }
 
+fn width_limit(quality: FrucQuality) -> usize {
+    match quality {
+        FrucQuality::Fast => 512,
+        FrucQuality::Balanced => 640,
+        FrucQuality::Best | FrucQuality::Auto => NET_W,
+    }
+}
+
+fn shape(width: usize, height: usize, limit: usize) -> (usize, usize) {
+    let w = width.min(limit).max(PAD);
+    (w, ((height * w + width / 2) / width).max(PAD))
+}
+
+impl Stats {
+    fn load(&self, display_fps: f64) -> f64 {
+        let frames = self.made + self.real + self.held + self.late;
+        (self.all_ms + self.prep_ms) * display_fps / (frames.max(1) as f64 * 1e3)
+    }
+
+    fn overloaded(&self, display_fps: f64) -> bool {
+        // At exactly twice the source rate only half the outputs need inference.
+        // Missed deadlines count even when skipping work reduced measured load.
+        self.load(display_fps) > BUSY || (self.late >= 3 && self.late * 10 > self.made + self.real + self.held)
+    }
+
+    fn smaller_width(&self, width: usize, display_fps: f64) -> usize {
+        // Cost roughly tracks pixel count. Under heavy load jump directly
+        // towards a sustainable size rather than spending several windows late.
+        let factor = (0.65 / self.load(display_fps)).sqrt().clamp(0.5, 0.8);
+        ((width as f64 * factor) as usize / PAD * PAD).max(MIN_W)
+    }
+}
+
 impl Rife {
-    /// For pictures of `width`×`height`, to be shown at `fps`.
-    pub(super) fn new(width: u32, height: u32, fps: f64) -> Result<Self> {
+    /// A seek invalidates picture history but not the fixed-shape DirectML session.
+    pub(super) fn new(width: u32, height: u32, display_fps: f64, speed: f64, quality: FrucQuality, previous: Option<Self>) -> Result<Self> {
         let (width, height) = (width as usize, height as usize);
-        // MOTIO_RIFE_W: try another network width (a tuning aid)
-        let net_w = std::env::var("MOTIO_RIFE_W").ok().and_then(|v| v.parse().ok()).unwrap_or(NET_W);
-        let net = Self::net(width, height, net_w, fps)?;
+        let fps = super::media_fps(display_fps, speed);
+        let auto = quality == FrucQuality::Auto;
+        let cap = std::env::var("MOTIO_RIFE_W").ok().and_then(|v| v.parse().ok()).unwrap_or(width_limit(quality));
+        let cap = width.min(cap).max(PAD);
+        let mut limit = cap;
+        if let Some(r) = &previous {
+            if auto && r.auto && r.cap == cap {
+                limit = r.net.w;
+            }
+        }
+        let (w, h) = shape(width, height, limit);
+        let net = match previous {
+            Some(mut r) if (r.net.wp, r.net.hp) == (w.next_multiple_of(PAD), h.next_multiple_of(PAD)) && (r.fallback.is_none() || r.retry_at.is_some()) => {
+                log::debug!("RIFE: reusing {}x{} network for {w}x{h}", r.net.wp, r.net.hp);
+                r.net.w = w;
+                r.net.h = h;
+                r.net
+            }
+            _ => Self::net(width, height, limit, fps)?,
+        };
         let thumb_h = (height * THUMB_W / width.max(1)).max(8) / 8 * 8;
-        Ok(Self { net, size: (width, height), fps, prev: None, next: 0.0, cuts: Cuts::default(), thumb_h, failed: false, stats: Stats::default() })
+        Ok(Self {
+            net, size: (width, height), fps, display_fps, auto, cap, light_windows: 0,
+            resizing: None, retry_at: None, prev: None, next: 0.0, cuts: Cuts::default(), thumb_h,
+            fallback: None, held: 0, skipped: 0, stats: Stats::default(),
+        })
+    }
+
+    pub(super) fn discard_history(&mut self) {
+        self.prev = None;
+    }
+
+    pub(super) fn width(&self) -> usize {
+        self.net.w
     }
 
     /// A network at most `net_w` wide for pictures of `width`×`height`.
     fn net(width: usize, height: usize, net_w: usize, fps: f64) -> Result<Net> {
-        let w = width.min(net_w).max(PAD);
-        let h = ((height * w + width / 2) / width).max(PAD);
+        let (w, h) = shape(width, height, net_w);
         let t0 = Instant::now();
         let net = Net::new(w, h)?;
         log::info!(
@@ -261,16 +343,91 @@ impl Rife {
         Ok(net)
     }
 
+    /// Load the new session off the decoding thread while the current one
+    /// still handles pictures that can meet their deadline.
+    fn adapt(&mut self) {
+        let old = self.net.w;
+        let width = if self.stats.overloaded(self.display_fps) {
+            self.light_windows = 0;
+            if old <= MIN_W {
+                log::warn!("RIFE can't keep up at {old} px; playing source frames for 8 seconds");
+                self.fallback = Some("RIFE overloaded");
+                self.retry_at = Some(Instant::now() + Duration::from_secs(8));
+                return;
+            }
+            self.stats.smaller_width(old, self.display_fps)
+        } else if old < self.cap && self.stats.late == 0 && self.stats.made >= 8 && self.stats.load(self.display_fps) < 0.4 {
+            // Require four consecutive light windows (~8 s) before stepping up.
+            self.light_windows += 1;
+            if self.light_windows < 4 {
+                return;
+            }
+            self.light_windows = 0;
+            (old * 5 / 4).next_multiple_of(PAD).min(self.cap)
+        } else {
+            self.light_windows = 0;
+            return;
+        };
+        let (w, h) = self.size;
+        let fps = self.fps;
+        log::info!("RIFE: adjusting network from {old} to {width} px");
+        match std::thread::Builder::new().name("motio-rife".into()).spawn(move || Self::net(w, h, width, fps)) {
+            Ok(job) => self.resizing = Some(job),
+            Err(e) => log::warn!("RIFE: cannot resize network: {e}"),
+        }
+    }
+
     /// Takes the next source picture; returns the frames now due, in order.
-    pub(super) fn push(&mut self, frame: VideoFrame) -> Vec<VideoFrame> {
+    pub(super) fn push(&mut self, frame: VideoFrame, clock: &Clock) -> Vec<VideoFrame> {
+        if self.retry_at.is_some_and(|at| at <= Instant::now()) {
+            self.retry_at = None;
+            self.fallback = None;
+            self.stats = Stats::default();
+            self.cuts = Cuts::default();
+        }
+        if self.fallback.is_none() {
+            self.report();
+        }
+        if self.fallback.is_some() {
+            self.prev = None;
+            return vec![frame];
+        }
+        if self.resizing.as_ref().is_some_and(|job| job.is_finished()) {
+            match self.resizing.take().unwrap().join() {
+                Ok(Ok(net)) => {
+                    self.net = net;
+                    // Keep the bridge picture and timeline across the resize.
+                    if let Some(prev) = &self.prev {
+                        self.net.load(&prev.frame, false);
+                    }
+                    self.stats = Stats::default();
+                }
+                Ok(Err(e)) => log::warn!("RIFE: keeping current network after resize failed: {e:#}"),
+                Err(_) => log::warn!("RIFE: resize worker stopped"),
+            }
+        }
+        let late = |pts: f64| !clock.paused() && clock.now().is_some_and(|t| pts <= t);
+        if late(frame.pts) {
+            // Both ends of the interval are already due. Skip even the input
+            // conversion and let the presenter pick the latest source picture.
+            self.prev = None;
+            self.stats.late += 1;
+            self.skipped += 1;
+            return vec![frame];
+        }
         let t0 = Instant::now();
-        let rgb = prepare(&frame, &self.net);
-        let thumb = thumbnail(&frame, THUMB_W, self.thumb_h);
-        self.stats.prep_ms += t0.elapsed().as_secs_f64() * 1e3;
+        let mut previous = self.prev.take();
+        let repeated = previous.as_ref().is_some_and(|src| same_picture(&src.frame, &frame));
+        let thumb = if let Some(prev) = previous.as_mut().filter(|_| repeated) {
+            std::mem::take(&mut prev.thumb)
+        } else {
+            self.net.load(&frame, previous.is_some());
+            thumbnail(&frame, THUMB_W, self.thumb_h)
+        };
         self.stats.pictures += 1;
-        let cur = Src { frame, rgb, thumb };
+        let cur = Src { frame, thumb };
         let mut out = Vec::new();
-        let Some(prev) = self.prev.take() else {
+        let Some(prev) = previous else {
             self.next = cur.frame.pts;
             self.prev = Some(cur);
             return out;
@@ -279,7 +436,7 @@ impl Rife {
         let span = tb - ta;
         // a jump in time (or pictures of another size after a rebuild): start over
         let broken = !(span > 1e-4 && span < 0.5) || prev.frame.width != cur.frame.width || prev.frame.height != cur.frame.height;
-        let cut = broken || self.cuts.is_cut(&cur.thumb, &prev.thumb, THUMB_W, self.thumb_h);
+        let cut = broken || (!repeated && self.cuts.is_cut(&cur.thumb, &prev.thumb, THUMB_W, self.thumb_h));
         if broken {
             out.push(real(&prev.frame, self.next.min(ta).max(ta - 1.0)));
             self.next = tb;
@@ -289,17 +446,20 @@ impl Rife {
         if self.next < ta - 1e-4 {
             self.next = ta;
         }
-        if !cut && !self.failed {
-            self.net.load(&prev.rgb, &cur.rgb);
-        }
+        self.stats.prep_ms += t0.elapsed().as_secs_f64() * 1e3;
         while self.next < tb - 1e-4 {
             let phase = ((self.next - ta) / span).clamp(0.0, 1.0);
             let nearest = if phase < 0.5 { &prev.frame } else { &cur.frame };
-            let f = if phase < ALIGNED || phase > 1.0 - ALIGNED {
+            let f = if repeated || phase < ALIGNED || phase > 1.0 - ALIGNED {
                 self.stats.real += 1;
                 real(nearest, self.next)
-            } else if cut || self.failed {
+            } else if cut || self.fallback.is_some() {
                 self.stats.held += 1;
+                self.held += 1;
+                real(nearest, self.next)
+            } else if late(self.next) {
+                self.stats.late += 1;
+                self.skipped += 1;
                 real(nearest, self.next)
             } else {
                 let t0 = Instant::now();
@@ -314,6 +474,7 @@ impl Rife {
                             b_y: cur.frame.y.clone(),
                             b_uv: cur.frame.uv.clone(),
                             phase: phase as f32,
+                            source_pts: nearest.pts,
                             w: self.net.w as u32,
                             h: self.net.h as u32,
                             flow,
@@ -323,26 +484,13 @@ impl Rife {
                     }
                     Err(e) => {
                         log::warn!("RIFE failed ({e:#}); showing source pictures only");
-                        self.failed = true;
+                        self.fallback = Some("RIFE inference failed");
                         real(nearest, self.next)
                     }
                 }
             };
             out.push(f);
             self.next += 1.0 / self.fps;
-        }
-        if self.report() && self.net.w > MIN_W {
-            // too slow for this GPU: a smaller network, starting with the next picture
-            let w = (self.net.w * 4 / 5).max(MIN_W);
-            log::warn!("RIFE can't keep up at {} px; trying {w} px", self.net.w);
-            match Self::net(self.size.0, self.size.1, w, self.fps) {
-                Ok(net) => self.net = net,
-                Err(e) => {
-                    log::warn!("RIFE failed ({e:#}); showing source pictures only");
-                    self.failed = true;
-                }
-            }
-            return out; // `cur` was prepared for the old network
         }
         self.prev = Some(cur);
         out
@@ -359,32 +507,30 @@ impl Rife {
         out
     }
 
-    /// Logs the stage's work every couple of seconds; true = it took more
-    /// than [`BUSY`] of the time its frames are shown for.
-    fn report(&mut self) -> bool {
+    /// Only time preparation and inference, excluding time waiting for the presenter.
+    fn report(&mut self) {
         let since = *self.stats.since.get_or_insert_with(Instant::now);
         let elapsed = since.elapsed().as_secs_f64();
         if elapsed < 2.0 {
-            return false;
+            return;
         }
-        let s = std::mem::take(&mut self.stats);
-        // against the time the frames put out stand for, not the clock: while
-        // the queue fills after a seek the stage runs flat out, and should
-        let frames = f64::from(s.made + s.real + s.held);
-        let load = (s.all_ms + s.prep_ms) * self.fps / (frames.max(1.0) * 1e3);
+        let s = &self.stats;
         log::debug!(
             target: "motio::rife",
-            "{} in-betweens ({:.1} ms each, {:.1} ms in the network), {} source pictures, {} held at cuts; preparing {:.1} ms per picture; busy {:.0}%",
+            "{} in-betweens ({:.1} ms each, {:.1} ms in the network), {} source pictures, {} held, {} late; preparing {:.1} ms per picture; busy {:.0}%",
             s.made,
             s.all_ms / f64::from(s.made.max(1)),
             s.net_ms / f64::from(s.made.max(1)),
             s.real,
             s.held,
+            s.late,
             s.prep_ms / f64::from(s.pictures.max(1)),
-            load * 100.0,
+            s.load(self.display_fps) * 100.0,
         );
-        // only a stretch that was mostly in-betweens says anything
-        load > BUSY && f64::from(s.made) > frames * 0.5
+        if self.auto && self.resizing.is_none() {
+            self.adapt();
+        }
+        self.stats = Stats::default();
     }
 }
 
@@ -447,8 +593,7 @@ fn thumbnail(f: &VideoFrame, w: usize, h: usize) -> Vec<u8> {
 
 /// The picture as the network wants it: planar RGB 0..1 at the network's
 /// size, the padding filled with the edge.
-fn prepare(f: &VideoFrame, net: &Net) -> Vec<f32> {
-    let (w, h, wp, hp) = (net.w, net.h, net.wp, net.hp);
+fn prepare(f: &VideoFrame, w: usize, h: usize, wp: usize, hp: usize, out: &mut [f32]) {
     let (fw, fh) = (f.width as usize, f.height as usize);
     let (cw, ch) = (fw.div_ceil(2), fh.div_ceil(2));
     let y = shrink(&f.y, fw, fh, 1, 0, w, h);
@@ -458,7 +603,6 @@ fn prepare(f: &VideoFrame, net: &Net) -> Vec<f32> {
     let kg = 1.0 - kr - kb;
     let (y_off, y_scale, c_scale) = if f.full_range { (0.0, 1.0 / 255.0, 1.0 / 255.0) } else { (16.0, 1.0 / 219.0, 1.0 / 224.0) };
     let n = wp * hp;
-    let mut out = vec![0f32; 3 * n];
     let (r, rest) = out.split_at_mut(n);
     let (g, b) = rest.split_at_mut(n);
     for j in 0..hp {
@@ -477,12 +621,67 @@ fn prepare(f: &VideoFrame, net: &Net) -> Vec<f32> {
             b[o] = bb.clamp(0.0, 1.0);
         }
     }
-    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adapts_at_double_rate_and_when_missing_deadlines() {
+        let mut s = Stats { made: 60, real: 60, all_ms: 1800.0, ..Default::default() };
+        assert!(s.overloaded(60.0));
+        assert!(!s.overloaded(30.0));
+        s.all_ms = 500.0;
+        assert!(!s.overloaded(60.0));
+        s.late = 18;
+        assert!(s.overloaded(60.0));
+    }
+
+    #[test]
+    fn severe_overload_skips_intermediate_sizes_without_exceeding_limits() {
+        let mut s = Stats { made: 60, all_ms: 900.0, ..Default::default() };
+        assert_eq!(s.smaller_width(832, 60.0), 640);
+        s.all_ms = 2200.0;
+        assert_eq!(s.smaller_width(832, 60.0), 448);
+        assert_eq!(s.smaller_width(512, 60.0), MIN_W);
+        // Deadlines can be missed even with no network runs to measure.
+        s.all_ms = 0.0;
+        assert_eq!(s.smaller_width(832, 60.0), 640);
+    }
+
+    #[test]
+    fn repeated_pictures_require_both_planes_and_matching_colour() {
+        let frame = VideoFrame {
+            epoch: 0, pts: 0.0, width: 2, height: 2,
+            y: Arc::new(vec![16, 235, 16, 235]), uv: Arc::new(vec![128, 128]),
+            full_range: false, bt709: true, synthetic: false, warp: None,
+        };
+        let mut next = real(&frame, 1.0 / 24.0);
+        next.y = Arc::new(frame.y.as_ref().clone());
+        assert!(same_picture(&frame, &next));
+        next.full_range = true;
+        assert!(!same_picture(&frame, &next));
+        next.full_range = false;
+        Arc::make_mut(&mut next.uv)[0] += 1;
+        assert!(!same_picture(&frame, &next));
+
+        // The preallocated tensor must be fully overwritten, including padding.
+        let mut rgb = [f32::NAN; 3 * 4 * 3];
+        prepare(&frame, 2, 2, 4, 3, &mut rgb);
+        for row in rgb.chunks_exact(4) {
+            assert!(row[0].abs() < 1e-5);
+            assert!(row[1..].iter().all(|&v| (v - 1.0).abs() < 1e-5));
+        }
+    }
+
+    #[test]
+    fn quality_caps_inference_at_source_resolution() {
+        assert_eq!(shape(1920, 1080, width_limit(FrucQuality::Fast)), (512, 288));
+        assert_eq!(shape(1920, 1080, width_limit(FrucQuality::Balanced)), (640, 360));
+        assert_eq!(shape(1920, 1080, width_limit(FrucQuality::Best)), (832, 468));
+        assert_eq!(shape(640, 360, width_limit(FrucQuality::Auto)), (640, 360));
+    }
 
     #[test]
     fn half_floats_round_trip() {

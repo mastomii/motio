@@ -11,6 +11,51 @@ use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
 use ff::ffi;
 
+pub const LANGUAGES: &[&str] = &[
+    "Indonesian", "English", "Arabic", "Chinese", "Dutch", "French", "German", "Hindi", "Italian",
+    "Japanese", "Korean", "Malay", "Portuguese", "Russian", "Spanish", "Thai", "Turkish", "Vietnamese",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Languages {
+    pub audio: &'static str,
+    pub subtitles: &'static str,
+}
+
+impl Default for Languages {
+    fn default() -> Self {
+        Self { audio: "Automatic", subtitles: "Automatic" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TrackFlags {
+    pub language: Option<&'static str>,
+    pub forced: bool,
+    pub default: bool,
+}
+
+impl TrackFlags {
+    /// Prefer a full translation for an explicit language. Automatic only
+    /// opts in to embedded subtitles marked forced or default.
+    fn rank(self, preferred: &str, external: bool) -> Option<u8> {
+        match preferred {
+            "Off" => None,
+            "Forced only" => self.forced.then_some(u8::from(self.default)),
+            "Automatic" if self.forced => Some(2),
+            "Automatic" if self.default => Some(1),
+            "Automatic" => external.then_some(0),
+            _ if self.language == Some(preferred) => Some(2 * u8::from(!self.forced) + u8::from(self.default)),
+            _ => None,
+        }
+    }
+}
+
+pub fn preferred_track(tracks: &[crate::media::Track], preferred: &str) -> Option<usize> {
+    tracks.iter().rev().filter_map(|(i, _, flags)| Some((*i, flags.rank(preferred, false)?)))
+        .max_by_key(|(_, score)| *score).map(|(i, _)| i)
+}
+
 /// A decoded bitmap subtitle (RGBA, straight alpha) placed on its canvas.
 #[derive(Clone)]
 pub struct SubImage {
@@ -29,6 +74,8 @@ pub struct SubEvent {
     /// `f64::INFINITY` until the next event closes it (PGS works that way).
     pub end: f64,
     pub text: String,
+    /// ASS \an7, \an8 and \an9 (often signs or translations above dialogue).
+    pub top: bool,
     pub images: Vec<SubImage>,
     /// Canvas the images are placed on (0 = the video size).
     pub canvas: (u32, u32),
@@ -46,10 +93,12 @@ pub struct SubStore {
     pub label: String,
     /// The track is complete (external file), so it can be auto-synced.
     pub complete: bool,
+    longest: f64,
 }
 
 impl SubStore {
     pub fn replace(&mut self, events: Vec<SubEvent>, label: String, complete: bool) {
+        self.longest = events.iter().map(|e| e.end - e.start).filter(|s| s.is_finite()).fold(0.0, f64::max);
         self.events = events;
         self.gen += 1;
         self.label = label;
@@ -63,12 +112,20 @@ impl SubStore {
     /// Insert a streamed event (dedupes repeats after a seek; closes the
     /// open-ended event before it).
     pub fn push(&mut self, ev: SubEvent) {
-        let i = self.events.partition_point(|e| e.start < ev.start - 0.0005);
-        if i < self.events.len() && (self.events[i].start - ev.start).abs() < 0.0005 {
+        if ev.end.is_finite() {
+            self.longest = self.longest.max(ev.end - ev.start);
+        }
+        let first = self.events.partition_point(|e| e.start < ev.start - 0.0005);
+        let i = self.events.partition_point(|e| e.start <= ev.start + 0.0005);
+        if let Some(old) = self.events[first..i].iter_mut().find(|e| e.text == ev.text && e.top == ev.top) {
             if ev.text.is_empty() && ev.images.is_empty() {
                 return;
             }
-            self.events[i] = ev;
+            let end = old.end;
+            *old = ev;
+            if old.end.is_infinite() {
+                old.end = end;
+            }
             return;
         }
         if i > 0 && self.events[i - 1].end.is_infinite() {
@@ -86,12 +143,48 @@ impl SubStore {
         self.events.insert(i, ev);
     }
 
+    /// Only evict expired embedded bitmaps. The demuxer can be several
+    /// seconds ahead of the clock, especially when a video has no audio.
+    pub fn trim_bitmaps(&mut self, playhead: f64, budget: usize) {
+        let bytes = |e: &SubEvent| e.images.iter().map(|im| im.rgba.len()).sum::<usize>();
+        let mut total: usize = self.events.iter().map(bytes).sum();
+        for e in &mut self.events {
+            if total <= budget {
+                break;
+            }
+            if !e.images.is_empty() && e.end <= playhead - 10.0 {
+                total -= bytes(e);
+                // Retain timestamps only. A seek into this cue must reread
+                // its packet even if a newer video keyframe is available.
+                e.images.clear();
+            }
+        }
+    }
+
+    /// Re-read the start of an evicted cue when seeking into its middle.
+    pub fn seek_from(&self, target: f64) -> f64 {
+        let i = self.events.partition_point(|e| e.start <= target);
+        self.events[..i].last()
+            .filter(|e| e.text.is_empty() && e.images.is_empty() && target < e.end.min(e.start + 30.0))
+            .map_or(target, |e| (e.start - 0.001).max(0.0))
+    }
+
+    /// Discard queued bitmaps from the old timeline after a successful seek.
+    pub fn discard_ahead(&mut self, target: f64) {
+        let i = self.events.partition_point(|e| e.start <= target + 10.0);
+        for e in &mut self.events[i..] {
+            e.images.clear();
+        }
+    }
+
     /// Events showing at `t`.
     pub fn at(&self, t: f64) -> impl Iterator<Item = &SubEvent> {
         // events rarely last over 10 s; scan back from the first that starts after t
         let i = self.events.partition_point(|e| e.start <= t);
-        let lo = self.events[..i].partition_point(|e| e.start < t - 30.0);
-        self.events[lo..i].iter().filter(move |e| t < e.end.min(e.start + 30.0))
+        let lo = self.events[..i].partition_point(|e| e.start < t - self.longest.max(30.0));
+        self.events[lo..i].iter().filter(move |e| {
+            (!e.images.is_empty() || !e.text.is_empty()) && t < e.end && (e.end.is_finite() || t < e.start + 30.0)
+        })
     }
 }
 
@@ -207,6 +300,7 @@ impl SubDecoder {
         };
         let mut text = String::new();
         let mut images = vec![];
+        let mut top = false;
         for i in 0..sub.num_rects as usize {
             let r = &**sub.rects.add(i);
             match r.type_ {
@@ -234,6 +328,7 @@ impl SubDecoder {
                 }
                 ffi::AVSubtitleType::SUBTITLE_ASS if !r.ass.is_null() => {
                     let s = std::ffi::CStr::from_ptr(r.ass).to_string_lossy();
+                    top |= [r"\an7", r"\an8", r"\an9"].iter().any(|tag| s.contains(tag));
                     push_line(&mut text, &ass_to_text(&s));
                 }
                 _ => {}
@@ -245,6 +340,7 @@ impl SubDecoder {
             start,
             end,
             text,
+            top,
             images,
             canvas: self.canvas,
             ad,
@@ -262,20 +358,61 @@ fn push_line(out: &mut String, s: &str) {
     out.push_str(s);
 }
 
+pub(crate) fn external_flags(video: &str, sub: &str) -> Option<TrackFlags> {
+    use std::path::Path;
+    let stem = Path::new(video).file_stem()?.to_str()?.to_lowercase();
+    let path = Path::new(sub);
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub") {
+        return None;
+    }
+    let name = path.file_stem()?.to_str()?.to_lowercase();
+    let tag = name.strip_prefix(&stem)?;
+    let mut flags = TrackFlags::default();
+    if tag.is_empty() {
+        return Some(flags);
+    }
+    // Require a separator and recognizable tags. "1" must not claim
+    // "10.id.srt", "1.2.srt" or "1 - Episode 2.srt".
+    if !tag.starts_with(['.', ' ', '_', '-', '[', '(']) {
+        return None;
+    }
+    let mut has_language = false;
+    for part in tag.split(['.', ' ', '_', '-', '[', ']', '(', ')']).filter(|s| !s.is_empty()) {
+        match part {
+            "forced" => flags.forced = true,
+            "default" => flags.default = true,
+            "cc" | "sdh" | "full" | "signs" | "songs" => {}
+            _ if !has_language && (language_name(part).is_some() ||
+                ((2..=3).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphabetic()))) => {
+                flags.language = language_name(part);
+                has_language = true;
+            }
+            _ if has_language && (part.len() == 2 || part.len() == 4) && part.bytes().all(|b| b.is_ascii_alphabetic()) => {}
+            _ => return None,
+        }
+    }
+    Some(flags)
+}
+
+pub fn preferred_external(video: &str, files: &[String], preferred: &str) -> Option<String> {
+    files.iter().rev().filter_map(|file| {
+        let flags = external_flags(video, file)?;
+        Some((file, flags.rank(preferred, true)?))
+    }).max_by_key(|(_, score)| *score).map(|(file, _)| file.clone())
+}
+
 /// Subtitle files next to the video: "Movie.srt", "Movie.id.srt", "Movie.en.forced.ass"…
 pub fn find_external(video: &str) -> Vec<String> {
-    let p = std::path::Path::new(video);
-    let (Some(dir), Some(stem)) = (p.parent(), p.file_stem().map(|s| s.to_string_lossy().to_lowercase())) else { return vec![] };
+    if video.contains("://") {
+        return vec![];
+    }
+    let dir = std::path::Path::new(video).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
     let mut out: Vec<String> = rd
         .flatten()
-        .map(|e| e.path())
-        .filter(|f| {
-            let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let name = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt" | "sub") && name.starts_with(&stem)
-        })
-        .map(|f| f.to_string_lossy().into_owned())
+        .filter(|e| external_flags(video, &e.file_name().to_string_lossy()).is_some() && e.path().is_file())
+        .map(|e| e.path().to_string_lossy().into_owned())
         .collect();
     out.sort();
     out
@@ -291,11 +428,14 @@ pub fn external_label(video: &str, sub: &str) -> String {
     if tag.is_empty() {
         return format!("External ({ext})");
     }
-    let lang = tag.split('.').next().unwrap_or(tag);
-    format!("{} ({ext})", language_name(lang).map(str::to_string).unwrap_or_else(|| tag.to_string()))
+    let flags = external_flags(video, sub).unwrap_or_default();
+    let lang = flags.language.unwrap_or(tag);
+    let suffix = if flags.forced { " · Forced" } else if flags.default { " · Default" } else { "" };
+    format!("{lang}{suffix} ({ext})")
 }
 
 pub fn language_name(code: &str) -> Option<&'static str> {
+    let code = code.split(['-', '_']).next()?;
     Some(match code.to_lowercase().as_str() {
         "id" | "ind" | "indonesian" => "Indonesian",
         "en" | "eng" | "english" => "English",
@@ -315,7 +455,7 @@ pub fn language_name(code: &str) -> Option<&'static str> {
         "vi" | "vie" => "Vietnamese",
         "hi" | "hin" => "Hindi",
         "tr" | "tur" => "Turkish",
-        _ => return None,
+        _ => return LANGUAGES.iter().copied().find(|name| name.eq_ignore_ascii_case(code)),
     })
 }
 
@@ -336,4 +476,73 @@ pub fn load_file(path: &str) -> Result<Vec<SubEvent>> {
         }
     }
     Ok(store.events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_must_belong_to_the_episode() {
+        let video = "Episode 1.mkv";
+        for file in ["Episode 1.srt", "episode 1.ID.SRT", "Episode 1 - English.ass", "Episode 1.en-US.forced.vtt"] {
+            assert!(external_flags(video, file).is_some(), "{file}");
+        }
+        for file in ["Episode 10.id.srt", "Episode 11.srt", "Episode 1.2.srt", "Episode 1 - Episode 2.srt", "Episode 1.mp4"] {
+            assert!(external_flags(video, file).is_none(), "{file}");
+        }
+        assert!(external_flags("1.mp4", "10.id.srt").is_none());
+    }
+
+    #[test]
+    fn language_preference_respects_disposition_and_off() {
+        let en = TrackFlags { language: language_name("eng"), forced: true, default: false };
+        let id = TrackFlags { language: language_name("id-ID"), forced: false, default: true };
+        let tracks = vec![(2, String::new(), id), (4, String::new(), en), (5, String::new(), TrackFlags { forced: false, ..en })];
+        assert_eq!(preferred_track(&tracks, "Automatic"), Some(4));
+        assert_eq!(preferred_track(&tracks, "Forced only"), Some(4));
+        assert_eq!(preferred_track(&tracks, "Indonesian"), Some(2));
+        assert_eq!(preferred_track(&tracks, "English"), Some(5));
+        assert_eq!(preferred_track(&tracks, "Off"), None);
+        let files = ["film.en.forced.ass".into(), "film.ind.srt".into(), "film.eng.srt".into()];
+        assert_eq!(preferred_external("film.mkv", &files, "English"), Some(files[2].clone()));
+        assert_eq!(preferred_external("film.mkv", &files, "Indonesian"), Some(files[1].clone()));
+        assert_eq!(preferred_external("film.mkv", &files, "Off"), None);
+    }
+
+    fn event(start: f64) -> SubEvent {
+        SubEvent { id: 0, start, end: start + 3.0, text: String::new(), top: false, images: vec![], canvas: (0, 0), ad: false }
+    }
+
+    #[test]
+    fn trim_expired_bitmaps_and_decode_again_on_seek() {
+        let mut store = SubStore::default();
+        let image = SubImage { x: 0, y: 0, w: 1, h: 1, rgba: Arc::new(vec![0; 4]) };
+        for t in [0.0, 40.0, 80.0] {
+            store.push(SubEvent { images: vec![image.clone()], ..event(t) });
+        }
+        store.trim_bitmaps(41.0, 8);
+        assert_eq!(store.at(1.0).count(), 0);
+        assert_eq!(store.events.iter().filter(|e| !e.images.is_empty()).count(), 2);
+        assert_eq!(store.at(41.0).count(), 1);
+        assert_eq!(store.at(81.0).count(), 1);
+        assert_eq!(store.seek_from(1.0), 0.0);
+        assert_eq!(store.seek_from(41.0), 41.0);
+        store.discard_ahead(1.0);
+        assert_eq!(store.at(81.0).count(), 0);
+        store.push(SubEvent { images: vec![image], ..event(0.0) });
+        assert_eq!(store.at(1.0).count(), 1);
+    }
+
+    #[test]
+    fn simultaneous_text_survives_seek_and_long_duration() {
+        let mut store = SubStore::default();
+        for _ in 0..2 {
+            store.push(SubEvent { text: "Sign".into(), end: 60.0, top: true, ..event(0.0) });
+            store.push(SubEvent { text: "Dialogue".into(), ..event(0.0) });
+        }
+        assert_eq!(store.at(1.0).count(), 2);
+        assert_eq!(store.at(59.0).count(), 1);
+        assert_eq!(store.at(60.0).count(), 0);
+    }
 }

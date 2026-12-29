@@ -19,7 +19,10 @@ use egui::{
 use winit::window::{ResizeDirection, Window};
 
 use crate::dsp::{self, DspParams};
-use crate::media::{FrucQuality, VideoSettings};
+use crate::media::{FrucQuality, PicturePreset, VideoSettings, NATURAL, PICTURE_PRESETS};
+
+mod browser;
+mod tmdb;
 
 /// Logical height of the title bar.
 pub const TITLE_H: f32 = 44.0;
@@ -64,7 +67,6 @@ mod ic {
     pub const STOP: &str = "\u{E71A}";
     pub const PREV: &str = "\u{E892}";
     pub const NEXT: &str = "\u{E893}";
-    pub const SETTINGS: &str = "\u{E713}";
     pub const OPEN: &str = "\u{E8E5}";
     pub const FOLDER: &str = "\u{E838}";
     pub const LINK: &str = "\u{E71B}";
@@ -73,8 +75,6 @@ mod ic {
     pub const KEYBOARD: &str = "\u{E765}";
     pub const RECENT: &str = "\u{E81C}";
     pub const CANCEL: &str = "\u{E711}";
-    pub const UP: &str = "\u{E70E}";
-    pub const DOWN: &str = "\u{E70D}";
     pub const BOOKMARK: &str = "\u{E8A4}";
     pub const REFRESH: &str = "\u{E72C}";
 }
@@ -95,6 +95,10 @@ pub struct LibItem {
 /// What the UI shows. Filled by the app every frame.
 pub struct View {
     pub has_media: bool,
+    pub seekable: bool,
+    pub connecting: bool,
+    pub buffering: bool,
+    pub media_error: Option<String>,
     pub name: String,
     pub pos: f64,
     pub duration: f64,
@@ -103,15 +107,19 @@ pub struct View {
     pub finished: bool,
     pub volume: f32,
     pub muted: bool,
+    pub output: (String, String),
+    pub audio_delay_ms: i32,
     pub has_audio: bool,
     pub interp_on: bool,
     pub interp_active: bool,
     /// Name of the interpolator at work (empty when none is).
     pub interp_engine: &'static str,
+    pub motion_reason: &'static str,
     pub src_fps: f64,
     pub out_fps: f64,
     pub display_fps: f64,
     pub enhance_on: bool,
+    pub ambient: bool,
     pub enhanced: Option<(u32, u32)>,
     pub settings: VideoSettings,
     /// Interpolation target follows the display refresh rate.
@@ -130,9 +138,16 @@ pub struct View {
     /// File facts for the Info tab (label, value).
     pub info: Vec<(String, String)>,
     pub chapters: Vec<(f64, String)>,
+    pub ab_loop: crate::AbLoop,
+    /// Milliseconds for the current file. URLs have no persistent bookmarks.
+    pub bookmarks: Option<Vec<u64>>,
     pub library: Vec<LibItem>,
-    pub has_prev: bool,
-    pub has_next: bool,
+    pub sources: Arc<Vec<crate::library::Source>>,
+    pub source_index: usize,
+    pub catalog: crate::library::State,
+    pub watchlist: Arc<std::collections::BTreeSet<String>>,
+    pub playlist: crate::playlist::Playlist,
+    pub playlist_durations: Arc<HashMap<String, f64>>,
     pub gpu: String,
     pub speed: f64,
     /// (stream index, label)
@@ -142,11 +157,13 @@ pub struct View {
     pub sub: SubSel,
     pub sub_delay: f64,
     pub sub_style: SubStyle,
+    pub languages: crate::subs::Languages,
     pub hide_ads: bool,
     /// Subtitle events showing now.
     pub sub_now: Vec<crate::subs::SubEvent>,
-    /// Source video size.
+    /// Visible picture size after sample aspect, rotation and cropping.
     pub video_size: (u32, u32),
+    pub geometry: Option<crate::geometry::Geometry>,
     /// A complete subtitle file is loaded (auto-sync possible).
     pub sub_can_sync: bool,
     /// Auto-sync running: progress 0..1.
@@ -154,8 +171,10 @@ pub struct View {
     /// Last auto-sync result.
     pub synced: Option<String>,
     pub dsp: DspParams,
+    pub dsp_bypass: bool,
     pub spectrum: Vec<f32>,
     pub autoplay: bool,
+    pub distraction_free: bool,
     pub compare: bool,
     /// Detected opening range, seconds.
     pub intro: Option<(f64, f64)>,
@@ -231,30 +250,58 @@ pub enum SubSel {
 
 #[derive(Clone, Debug)]
 pub enum Action {
+    ShowLibrary,
+    LibraryHome,
+    CreateLibrary(crate::library::Kind),
+    SelectLibrary(usize),
+    ToggleWatchlist(String),
+    RefreshLibrary,
+    MetadataChanged,
+    RemoveLibrary,
+    PlayLibrary { files: Vec<String>, index: usize, start: Option<f64> },
     OpenDialog,
     OpenFolder,
     Open(String),
+    RetryOpen,
+    CancelOpen,
     ClearRecent,
+    RemoveRecent(String),
     Close,
     Quit,
     TogglePause,
     Stop,
     SeekTo(f64),
     SeekBy(f64),
+    GoToTime,
+    StepFrame(bool),
+    CycleLoop,
+    Bookmark(Option<u64>),
     Prev,
     Next,
+    OpenItem(usize),
+    ProbeDuration(String),
+    AppendFiles,
+    RemoveItem(usize),
+    Repeat(crate::playlist::Repeat),
+    Shuffle,
     ToggleInterp,
     ToggleEnhance,
+    ToggleAmbient,
     /// `None` = follow the display refresh rate.
     TargetFps(Option<u32>),
     Settings(VideoSettings),
+    PicturePreset(PicturePreset),
+    SetGeometry(Option<crate::geometry::Geometry>),
     SetVolume(f32),
     VolumeBy(f32),
+    SelectOutput(String),
+    AudioDelay(i32),
     ToggleMute,
     ToggleFullscreen,
     ToggleOnTop,
     ToggleMini,
     ToggleLockAspect,
+    ToggleDistractionFree,
     /// Trim the window to the video's shape now.
     FitToVideo,
     /// Set the window height in physical pixels, 0 = native.
@@ -272,16 +319,19 @@ pub enum Action {
     /// Absolute subtitle delay, seconds.
     SubDelay(f64),
     SubStyle(SubStyle),
+    Languages(crate::subs::Languages),
     ToggleHideAds,
     SyncSubs,
     CancelSync,
     UndoSync,
     Dsp(DspParams),
+    ToggleDspBypass,
     ToggleAutoplay,
     ToggleCompare,
     Screenshot,
     // handled inside the UI
     ToggleSettingsPanel,
+    TogglePlaylistPanel,
     About,
     Shortcuts,
     OpenUrlDialog,
@@ -304,34 +354,6 @@ pub const DOWNSCALERS: &[(&str, &str)] = &[
     ("bilinear", "Bilinear"),
 ];
 const DEBAND: &[(u8, &str)] = &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")];
-/// Picture presets: name, (brightness, contrast, saturation, gamma), sharpen.
-/// Gamma above 1 lifts shadows and mid-tones.
-const PICTURE_PRESETS: &[(&str, [f32; 4], u8)] = &[
-    ("Natural", [0.0, 1.0, 1.0, 1.0], 1),
-    ("Vivid", [0.0, 1.15, 1.45, 1.05], 3),
-    ("Cinema", [-0.02, 1.12, 1.15, 0.95], 2),
-    ("Bright", [0.03, 1.0, 1.1, 1.3], 2),
-    ("Soft", [0.0, 0.94, 0.9, 1.0], 0),
-];
-
-fn picture_preset(s: &VideoSettings) -> &'static str {
-    PICTURE_PRESETS
-        .iter()
-        .find(|(_, c, sh)| {
-            (s.brightness - c[0]).abs() < 1e-3
-                && (s.contrast - c[1]).abs() < 1e-3
-                && (s.saturation - c[2]).abs() < 1e-3
-                && (s.gamma - c[3]).abs() < 1e-3
-                && s.hue == 0.0
-                && s.sharpen == *sh
-        })
-        .map(|p| p.0)
-        .unwrap_or("Custom")
-}
-
-fn with_picture_preset(s: &VideoSettings, c: [f32; 4], sharpen: u8) -> VideoSettings {
-    VideoSettings { brightness: c[0], contrast: c[1], saturation: c[2], gamma: c[3], hue: 0.0, sharpen, ..s.clone() }
-}
 const QUALITY: &[(FrucQuality, &str)] = &[
     (FrucQuality::Auto, "Auto"),
     (FrucQuality::Fast, "Fast"),
@@ -349,7 +371,14 @@ enum Tab {
     Video,
     Audio,
     Subs,
+    Library,
     Info,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Sheet {
+    Settings,
+    Playlist,
 }
 
 pub const SPEEDS: &[f64] = &[0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
@@ -359,12 +388,16 @@ pub fn fmt_speed(s: f64) -> String {
 }
 
 pub struct Ui {
+    browser: browser::Browser,
+    browsing: bool,
+    in_player: bool,
     ctx: egui::Context,
     state: egui_winit::State,
     renderer: egui_wgpu::Renderer,
     prims: Vec<egui::ClippedPrimitive>,
     textures_free: Vec<egui::TextureId>,
     ppp: f32,
+    pub repaint_after: Duration,
     last_activity: Instant,
     /// On-screen display: title, detail, since.
     toast: Option<(String, String, Instant)>,
@@ -374,16 +407,21 @@ pub struct Ui {
     vol_drag: bool,
     /// Seek-bar drag in progress: the time under the pointer.
     scrub: Option<f64>,
-    /// Single click on the video, waiting to see whether it becomes a double click.
-    show_settings: bool,
+    sheet: Option<Sheet>,
+    reveal_playlist: bool,
     tab: Tab,
+    other_tab: Tab,
+    tmdb: tmdb::Editor,
     show_about: bool,
     show_keys: bool,
     show_url: bool,
     url: String,
+    folder_notice: Option<&'static str>,
+    time_input: Option<String>,
     thumbs: HashMap<String, TextureHandle>,
     /// The Motio mark (128 px, mipmapped).
     logo: TextureHandle,
+    tmdb_logo: Option<TextureHandle>,
     /// Seek previews of the open file: (time, texture), sorted by time.
     previews: Vec<(f64, TextureHandle)>,
     /// Time the seek bar wants a preview for (read by the app).
@@ -432,6 +470,30 @@ pub fn fmt_time(t: f64, long: bool) -> String {
     let t = t.max(0.0) as u64;
     let (h, m, s) = (t / 3600, (t / 60) % 60, t % 60);
     if h > 0 || long { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+/// Seconds, mm:ss or hh:mm:ss. Fractional seconds are allowed in all forms.
+fn parse_time(input: &str, duration: f64) -> Option<f64> {
+    let mut parts = input.trim().rsplit(':');
+    let seconds = parts.next()?;
+    if !seconds.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return None;
+    }
+    let mut t: f64 = seconds.parse().ok()?;
+    if let Some(minutes) = parts.next() {
+        let m: u32 = minutes.parse().ok()?;
+        if t >= 60.0 {
+            return None;
+        }
+        t += m as f64 * 60.0;
+        if let Some(hours) = parts.next() {
+            if m >= 60 || parts.next().is_some() {
+                return None;
+            }
+            t += hours.parse::<u32>().ok()? as f64 * 3600.0;
+        }
+    }
+    (t.is_finite() && (duration <= 0.0 || t < duration)).then_some(t)
 }
 
 /// "51 min", "1 h 12 min".
@@ -688,6 +750,7 @@ enum Ico {
     Sparkle,
     Film,
     Skip,
+    Previous,
     Close,
 }
 
@@ -743,6 +806,10 @@ fn draw_icon(p: &Painter, icon: Ico, c: Pos2, size: f32, color: Color32) {
         Ico::Skip => {
             p.add(closed(&[(5.0, 5.5), (15.5, 12.0), (5.0, 18.5)]));
             p.add(line(&[(19.0, 5.5), (19.0, 18.5)]));
+        }
+        Ico::Previous => {
+            p.add(closed(&[(19.0, 5.5), (8.5, 12.0), (19.0, 18.5)]));
+            p.add(line(&[(5.0, 5.5), (5.0, 18.5)]));
         }
         Ico::Volume(_) | Ico::Muted => {
             let level = if let Ico::Volume(l) = icon { l } else { 0 };
@@ -879,6 +946,11 @@ fn menu_setup(ui: &mut egui::Ui) {
     ui.set_min_width(240.0);
 }
 
+fn scroll_menu(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let height = (ui.ctx().content_rect().height() - TITLE_H - 24.0).max(80.0);
+    egui::ScrollArea::vertical().max_height(height).show(ui, add);
+}
+
 fn menu_heading(ui: &mut egui::Ui, text: &str) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -904,13 +976,13 @@ fn switch(ui: &mut egui::Ui, on: bool, salt: &str) -> egui::Response {
 /// Segmented control; returns true when the value changed.
 fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, value: &mut T, options: &[(T, &str)], height: f32) -> bool {
     let mut changed = false;
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height + 6.0), Sense::hover());
+    let (outer, group) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height + 6.0), Sense::hover());
     ui.painter().rect_filled(outer, CornerRadius::same(10), black(0.3));
     let n = options.len() as f32;
     let w = (outer.width() - 6.0 - 2.0 * (n - 1.0)) / n;
     for (i, (val, label)) in options.iter().enumerate() {
         let r = Rect::from_min_size(outer.min + Vec2::new(3.0 + i as f32 * (w + 2.0), 3.0), Vec2::new(w, height));
-        let resp = ui.interact(r, id(&format!("seg{label}")), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let resp = ui.interact(r, group.id.with(i), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         let sel = *value == *val;
         let p = ui.painter();
         if sel {
@@ -987,7 +1059,7 @@ fn h_gradient(rect: Rect, radius: CornerRadius, left: Color32, right: Color32) -
             (c.r() as u16 * v.color.a() as u16 / 255) as u8,
             (c.g() as u16 * v.color.a() as u16 / 255) as u8,
             (c.b() as u16 * v.color.a() as u16 / 255) as u8,
-            v.color.a(),
+            (c.a() as u16 * v.color.a() as u16 / 255) as u8,
         );
     }
     Shape::mesh(mesh)
@@ -1003,6 +1075,15 @@ fn file_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     if item(ui, ic::FOLDER, "Open folder…", "", true) {
         a.push(Action::OpenFolder);
     }
+    if item(ui, ic::RECENT, "Library", "", true) {
+        if v.has_media {
+            a.push(Action::Close);
+        }
+        a.push(Action::ShowLibrary);
+    }
+    if v.has_media && item(ui, "", "Add to playlist…", "", true) {
+        a.push(Action::AppendFiles);
+    }
     if item(ui, ic::LINK, "Open URL…", "Ctrl+U", true) {
         a.push(Action::OpenUrlDialog);
     }
@@ -1013,10 +1094,6 @@ fn file_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
                 if item(ui, "", &file_name(&it.path), &sc, true) {
                     a.push(Action::Open(it.path.clone()));
                 }
-            }
-            ui.separator();
-            if item(ui, ic::CANCEL, "Clear list", "", true) {
-                a.push(Action::ClearRecent);
             }
         });
     });
@@ -1033,65 +1110,224 @@ fn intro_active(v: &View) -> bool {
     v.intro.is_some_and(|(s, e)| v.pos >= s && v.pos < e)
 }
 
-fn playback_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
-    menu_setup(ui);
-    let m = v.has_media;
+fn playlist_items(
+    ui: &mut egui::Ui,
+    list: &crate::playlist::Playlist,
+    durations: &HashMap<String, f64>,
+    current_duration: f64,
+    reveal: bool,
+    a: &mut Vec<Action>,
+) {
+    const ROW: f32 = 40.0;
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let mut scroll = egui::ScrollArea::vertical().id_salt("playlist").auto_shrink([false, false]).min_scrolled_height(0.0);
+    if reveal {
+        let stride = ROW + ui.spacing().item_spacing.y;
+        let offset = list.index as f32 * stride - (ui.available_height() - ROW) * 0.5;
+        scroll = scroll.vertical_scroll_offset(offset.max(0.0));
+    }
+    scroll.show_rows(ui, ROW, list.files.len(), |ui, rows| {
+        for i in rows {
+            let (_, rect) = ui.allocate_space(Vec2::new(ui.available_width(), ROW));
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+            let path = &list.files[i];
+            let current = i == list.index;
+            let seconds = if current {
+                current_duration
+            } else if let Some(&duration) = durations.get(path) {
+                duration
+            } else {
+                a.push(Action::ProbeDuration(path.clone()));
+                0.0
+            };
+            let time = if seconds > 0.0 { fmt_time(seconds, false) } else { "—".into() };
+            let name = file_name(path);
+            let cy = rect.center().y;
+            let marker = Pos2::new(rect.left() + 17.0, cy);
+            if current {
+                ui.painter().rect_filled(rect, CornerRadius::same(10), accent(0.14));
+                play_glyph(ui.painter(), marker, 14.0, false, ACCENT_TEXT);
+                ui.interact(rect, id("playlist_current"), Sense::hover()).on_hover_text(path);
+            } else {
+                let open = rect.with_max_x(rect.right() - 34.0);
+                let row = hit(ui, open, &format!("playlist_open_{i}")).on_hover_text(path);
+                row.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name} · {time}")));
+                if row.clicked() {
+                    a.push(Action::OpenItem(i));
+                }
+                ui.painter().text(marker, Align2::CENTER_CENTER, i + 1, regular(12.0), faint());
+                let remove = Rect::from_center_size(rect.right_center() - Vec2::new(17.0, 0.0), Vec2::splat(28.0));
+                let x = hit(ui, remove, &format!("playlist_remove_{i}")).on_hover_text("Remove from playlist");
+                x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {name} from playlist")));
+                draw_icon(ui.painter(), Ico::Close, remove.center(), 13.0, if x.hovered() { TEXT } else { faint() });
+                if x.clicked() {
+                    a.push(Action::RemoveItem(i));
+                }
+            }
+            let p = ui.painter();
+            let right = rect.right() - 40.0;
+            let x = rect.left() + 34.0;
+            let color = if current { ACCENT_TEXT } else { TEXT };
+            let duration = p.text(Pos2::new(right, cy), Align2::RIGHT_CENTER, time, mono(12.0), if current { ACCENT_TEXT } else { dim() });
+            let title = elided(p, &name, medium(13.5), color, right - x - duration.width().max(55.0) - 10.0);
+            place(p, title, x, cy, color);
+        }
+    });
+}
+
+fn playlist_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    use crate::playlist::Repeat;
+    let list = &v.playlist;
+    if list.files.len() > 1 {
+        if item(ui, ic::PREV, "Previous file", "PgUp", list.neighbour(-1).is_some()) {
+            a.push(Action::Prev);
+        }
+        if item(ui, ic::NEXT, "Next file", "PgDn", list.neighbour(1).is_some()) {
+            a.push(Action::Next);
+        }
+        if item(ui, ic::FOLDER, "Playlist", "", true) {
+            a.push(Action::TogglePlaylistPanel);
+        }
+        if check(ui, list.shuffled(), "Shuffle", "", true) {
+            a.push(Action::Shuffle);
+        }
+    }
+    if v.has_media {
+        submenu(ui, "", "Repeat", |ui| {
+            for (mode, label) in [(Repeat::Off, "Off"), (Repeat::One, "One"), (Repeat::All, "All")] {
+                if check(ui, mode == list.repeat, label, "", true) {
+                    a.push(Action::Repeat(mode));
+                }
+            }
+        });
+    }
+}
+
+fn navigation_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    for (label, d, sc) in [("Forward 5 seconds", 5.0, "→"), ("Back 5 seconds", -5.0, "←"), ("Forward 30 seconds", 30.0, "Ctrl+→"), ("Back 30 seconds", -30.0, "Ctrl+←")] {
+        if item(ui, "", label, sc, v.seekable) {
+            a.push(Action::SeekBy(d));
+        }
+    }
+    if item(ui, "", "Go to start", "Home", v.seekable) {
+        a.push(Action::SeekTo(0.0));
+    }
+    if item(ui, "", "Go to time…", "Ctrl+G", v.seekable) {
+        a.push(Action::GoToTime);
+    }
+    for (next, label, key) in [(false, "Previous frame", ","), (true, "Next frame", ".")] {
+        if item(ui, "", label, key, v.seekable) {
+            a.push(Action::StepFrame(next));
+        }
+    }
+    let label = match v.ab_loop {
+        crate::AbLoop::Off => "Set loop start (A)",
+        crate::AbLoop::Start(_) => "Set loop end (B)",
+        crate::AbLoop::Active(..) => "Clear A–B loop",
+    };
+    if item(ui, "", label, "L", v.seekable) {
+        a.push(Action::CycleLoop);
+    }
+    if let Some(marks) = &v.bookmarks {
+        ui.separator();
+        if item(ui, ic::BOOKMARK, "Add bookmark", "Ctrl+B", v.seekable) {
+            a.push(Action::Bookmark(None));
+        }
+        if !marks.is_empty() {
+            submenu(ui, "", "Bookmarks", |ui| {
+                egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
+                    for &ms in marks {
+                        let time = ms as f64 / 1000.0;
+                        ui.horizontal(|ui| {
+                            if item(ui, "", &format!("{}.{:03}", fmt_time(time, false), ms % 1000), "", v.seekable) {
+                                a.push(Action::SeekTo(time));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    a.push(Action::Bookmark(Some(ms)));
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+        }
+    }
+}
+
+fn play_item(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     let (icon, label) = if v.finished {
         (ic::REFRESH, "Replay")
-    } else if v.paused || !m {
+    } else if v.paused {
         (ic::PLAY, "Play")
     } else {
         (ic::PAUSE, "Pause")
     };
-    if item(ui, icon, label, "Space", m) {
+    if item(ui, icon, label, "Space", true) {
         a.push(Action::TogglePause);
     }
-    if m && intro_active(v) && item(ui, ic::NEXT, "Skip intro", "", true) {
-        a.push(Action::SkipIntro);
-    }
-    if item(ui, ic::STOP, "Stop", "S", m) {
-        a.push(Action::Stop);
-    }
-    ui.separator();
-    for (label, d, sc) in [("Forward 5 seconds", 5.0, "→"), ("Back 5 seconds", -5.0, "←"), ("Forward 30 seconds", 30.0, "Ctrl+→"), ("Back 30 seconds", -30.0, "Ctrl+←")] {
-        if item(ui, "", label, sc, m) {
-            a.push(Action::SeekBy(d));
+}
+
+fn audio_tracks(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    for (i, label) in &v.audio_tracks {
+        if check(ui, v.audio_track == Some(*i), label, "", true) {
+            a.push(Action::SetAudioTrack(*i));
         }
     }
-    if item(ui, "", "Go to start", "Home", m) {
-        a.push(Action::SeekTo(0.0));
-    }
-    if !v.chapters.is_empty() {
-        submenu(ui, ic::BOOKMARK, "Chapters", |ui| chapter_items(ui, v, a));
-    }
-    submenu(ui, "", &format!("Speed · {}", fmt_speed(v.speed)), |ui| speed_items(ui, v, a));
-    ui.separator();
-    if item(ui, ic::PREV, "Previous file", "PgUp", v.has_prev) {
-        a.push(Action::Prev);
-    }
-    if item(ui, ic::NEXT, "Next file", "PgDn", v.has_next) {
-        a.push(Action::Next);
+}
+
+fn playback_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    menu_setup(ui);
+    if v.has_media {
+        play_item(ui, v, a);
+        if intro_active(v) && item(ui, ic::NEXT, "Skip intro", "", true) {
+            a.push(Action::SkipIntro);
+        }
+        if item(ui, ic::STOP, "Stop", "S", true) {
+            a.push(Action::Stop);
+        }
+        if v.seekable {
+            submenu(ui, "", "Navigation", |ui| scroll_menu(ui, |ui| navigation_items(ui, v, a)));
+            if !v.chapters.is_empty() {
+                submenu(ui, ic::BOOKMARK, "Chapters", |ui| chapter_items(ui, v, a));
+            }
+            submenu(ui, "", &format!("Speed · {}", fmt_speed(v.speed)), |ui| speed_items(ui, v, a));
+        }
+        if v.audio_tracks.len() > 1 {
+            submenu(ui, "", "Audio track", |ui| audio_tracks(ui, v, a));
+        }
+        if item(ui, "", "Screenshot", "Ctrl+S", true) {
+            a.push(Action::Screenshot);
+        }
+        ui.separator();
+        playlist_menu(ui, v, a);
     }
     if check(ui, v.autoplay, "Auto-play next file", "", true) {
         a.push(Action::ToggleAutoplay);
     }
-    ui.separator();
-    if item(ui, "", "Screenshot", "Ctrl+S", m) {
-        a.push(Action::Screenshot);
-    }
 }
 
 fn speed_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
-    menu_heading(ui, "PLAYBACK SPEED");
+    ui.set_width(240.0);
+    ui.add_enabled_ui(v.seekable, |ui| {
+        let mut sp = v.speed as f32;
+        slider(ui, "Speed", &mut sp, 0.25..=4.0, 1.0, &|x| fmt_speed(x as f64));
+        if (sp as f64 - v.speed).abs() > 0.02 {
+            a.push(Action::SetSpeed((sp as f64 * 20.0).round() / 20.0));
+        }
+    });
+    ui.separator();
     for &s in SPEEDS {
         let sc = if (s - 1.0).abs() < 1e-3 { "Backspace" } else { "" };
-        if check(ui, (v.speed - s).abs() < 1e-3, &if (s - 1.0).abs() < 1e-3 { "Normal".to_string() } else { fmt_speed(s) }, sc, v.has_media) {
+        if check(ui, (v.speed - s).abs() < 1e-3, &if (s - 1.0).abs() < 1e-3 { "Normal".to_string() } else { fmt_speed(s) }, sc, v.seekable) {
             a.push(Action::SetSpeed(s));
         }
     }
 }
 
-fn sub_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+fn subtitle_tracks(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     if check(ui, v.sub == SubSel::Off, "Off", "", v.has_media) {
         a.push(Action::SetSub(SubSel::Off));
     }
@@ -1100,6 +1336,10 @@ fn sub_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
             a.push(Action::SetSub(sel.clone()));
         }
     }
+}
+
+fn sub_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    subtitle_tracks(ui, v, a);
     if item(ui, ic::OPEN, "Load subtitle file…", "", v.has_media) {
         a.push(Action::LoadSubFile);
     }
@@ -1121,28 +1361,6 @@ fn sync_item(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     }
     if v.synced.is_some() && item(ui, "", "Undo sync", "", true) {
         a.push(Action::UndoSync);
-    }
-}
-
-fn subtitles_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
-    menu_setup(ui);
-    menu_heading(ui, "TRACK");
-    sub_items(ui, v, a);
-    ui.separator();
-    sync_item(ui, v, a);
-    let on = v.sub != SubSel::Off;
-    if item(ui, "", "Delay −0.1 s", "Z", on) {
-        a.push(Action::SubDelay(v.sub_delay - 0.1));
-    }
-    if item(ui, "", "Delay +0.1 s", "X", on) {
-        a.push(Action::SubDelay(v.sub_delay + 0.1));
-    }
-    if v.sub_delay.abs() > 1e-3 && item(ui, "", &format!("Reset delay ({:+.2} s)", v.sub_delay), "", true) {
-        a.push(Action::SubDelay(0.0));
-    }
-    ui.separator();
-    if check(ui, v.hide_ads, "Hide adverts and credits", "", true) {
-        a.push(Action::ToggleHideAds);
     }
 }
 
@@ -1174,106 +1392,58 @@ fn fps_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     }
 }
 
-fn video_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
-    menu_setup(ui);
-    if check(ui, v.interp_on, "Frame interpolation", "I", true) {
-        a.push(Action::ToggleInterp);
-    }
-    submenu(ui, "", "Interpolate to", |ui| fps_items(ui, v, a));
-    submenu(ui, "", "Motion quality", |ui| {
-        for &(q, l) in QUALITY {
-            if check(ui, v.settings.quality == q, l, "", true) {
-                a.push(Action::Settings(VideoSettings { quality: q, ..v.settings.clone() }));
-            }
+// Selecting the current preset is meaningful too: it exits Compare or bypass.
+fn picture_presets(ui: &mut egui::Ui, current: &str, a: &mut Vec<Action>) {
+    for &preset in PICTURE_PRESETS {
+        if check(ui, current == preset.name, preset.name, "", true) {
+            a.push(Action::PicturePreset(preset));
         }
-    });
-    ui.separator();
-    if check(ui, v.enhance_on, "Enhancement", "E", true) {
-        a.push(Action::ToggleEnhance);
-    }
-    submenu(ui, "", "Upscaler", |ui| {
-        for &(k, l) in UPSCALERS {
-            if check(ui, v.settings.upscaler == k, l, "", true) {
-                a.push(Action::Settings(VideoSettings { upscaler: k, ..v.settings.clone() }));
-            }
-        }
-    });
-    submenu(ui, "", "Picture preset", |ui| {
-        let cur = picture_preset(&v.settings);
-        for &(name, c, sh) in PICTURE_PRESETS {
-            if check(ui, cur == name, name, "", true) {
-                a.push(Action::Settings(with_picture_preset(&v.settings, c, sh)));
-            }
-        }
-    });
-    submenu(ui, "", "Sharpen", |ui| {
-        for &(k, l) in DEBAND {
-            if check(ui, v.settings.sharpen == k, l, "", v.enhance_on) {
-                a.push(Action::Settings(VideoSettings { sharpen: k, ..v.settings.clone() }));
-            }
-        }
-    });
-    submenu(ui, "", "Debanding", |ui| {
-        for &(k, l) in DEBAND {
-            if check(ui, v.settings.deband == k, l, "", true) {
-                a.push(Action::Settings(VideoSettings { deband: k, ..v.settings.clone() }));
-            }
-        }
-    });
-    if item(ui, "", "Reset picture adjustments", "", !v.settings.color_neutral()) {
-        let mut s = v.settings.clone();
-        s.reset_color();
-        a.push(Action::Settings(s));
-    }
-    ui.separator();
-    if item(ui, ic::SETTINGS, "Video settings…", "Ctrl+P", true) {
-        a.push(Action::ToggleSettingsPanel);
     }
 }
 
-fn audio_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
-    menu_setup(ui);
-    if v.audio_tracks.len() > 1 {
-        submenu(ui, "", "Track", |ui| {
-            for (i, label) in &v.audio_tracks {
-                if check(ui, v.audio_track == Some(*i), label, "", true) {
-                    a.push(Action::SetAudioTrack(*i));
-                }
-            }
-        });
-    }
-    submenu(ui, "", &format!("Equalizer · {}", dsp::preset_name(&v.dsp.eq)), |ui| {
-        for (name, gains) in dsp::PRESETS {
-            if check(ui, dsp::preset_name(&v.dsp.eq) == *name, name, "", true) {
-                a.push(Action::Dsp(DspParams { eq: *gains, ..v.dsp.clone() }));
-            }
+fn audio_profiles(ui: &mut egui::Ui, current: &DspParams, a: &mut Vec<Action>) {
+    for (name, profile) in dsp::PROFILES {
+        if check(ui, current == profile, name, "", true) {
+            a.push(Action::Dsp(profile.clone()));
         }
-    });
-    if check(ui, v.dsp.dialogue > 0.01, "Clear dialogue", "", true) {
-        a.push(Action::Dsp(DspParams { dialogue: if v.dsp.dialogue > 0.01 { 0.0 } else { 1.0 }, ..v.dsp.clone() }));
     }
-    if check(ui, v.dsp.surround > 0.01, "3D surround (headphones)", "", true) {
-        a.push(Action::Dsp(DspParams { surround: if v.dsp.surround > 0.01 { 0.0 } else { 1.0 }, ..v.dsp.clone() }));
+}
+
+fn eq_presets(ui: &mut egui::Ui, current: &DspParams, a: &mut Vec<Action>) {
+    let selected = dsp::preset_name(&current.eq);
+    for (name, gains) in dsp::PRESETS {
+        if check(ui, selected == *name, name, "", true) {
+            a.push(Action::Dsp(DspParams { eq: *gains, ..current.clone() }));
+        }
     }
-    if check(ui, v.dsp.night, "Night mode", "", true) {
-        a.push(Action::Dsp(DspParams { night: !v.dsp.night, ..v.dsp.clone() }));
+}
+
+fn output_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    // Only enumerate devices when the output picker is actually open.
+    type Outputs = (Instant, Option<Arc<Vec<(String, String)>>>);
+    let key = id("output_devices");
+    let cached = ui.ctx().data(|d| d.get_temp::<Outputs>(key));
+    let list = if let Some((_, list)) = cached.filter(|(when, _)| when.elapsed() < Duration::from_secs(2)) {
+        list
+    } else {
+        let list = crate::audio::AudioOut::outputs().ok().map(Arc::new);
+        ui.ctx().data_mut(|d| d.insert_temp(key, (Instant::now(), list.clone())));
+        list
+    };
+    let Some(list) = list else {
+        ui.label("Cannot list audio outputs");
+        if ui.button("Retry").clicked() {
+            ui.ctx().data_mut(|d| d.remove::<Outputs>(key));
+        }
+        return;
+    };
+    if check(ui, v.output.0.is_empty() && !v.output.1.is_empty(), "System default", "", true) {
+        a.push(Action::SelectOutput(String::new()));
     }
-    if check(ui, v.dsp.leveler, "Volume leveler", "", true) {
-        a.push(Action::Dsp(DspParams { leveler: !v.dsp.leveler, ..v.dsp.clone() }));
-    }
-    ui.separator();
-    if item(ui, ic::UP, "Volume up", "↑", true) {
-        a.push(Action::VolumeBy(0.05));
-    }
-    if item(ui, ic::DOWN, "Volume down", "↓", true) {
-        a.push(Action::VolumeBy(-0.05));
-    }
-    if check(ui, v.muted, "Mute", "M", true) {
-        a.push(Action::ToggleMute);
-    }
-    if v.has_media && !v.has_audio {
-        ui.separator();
-        menu_heading(ui, "THIS FILE HAS NO AUDIO");
+    for (id, name) in list.iter() {
+        if check(ui, v.output.0 == *id, name, "", true) {
+            a.push(Action::SelectOutput(id.clone()));
+        }
     }
 }
 
@@ -1288,7 +1458,6 @@ pub fn window_size_label(height: u32) -> String {
 }
 
 fn window_size_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
-    menu_heading(ui, "WINDOW SIZE");
     for h in WINDOW_HEIGHTS {
         if check(ui, v.window_height == *h, &window_size_label(*h), "", true) {
             a.push(Action::SetWindowHeight(*h));
@@ -1296,10 +1465,55 @@ fn window_size_items(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     }
 }
 
+fn transform_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    let Some(mut g) = v.geometry else { return };
+    submenu(ui, "", "Rotate, zoom & crop", |ui| {
+        if item(ui, "", "Rotate right", "", true) {
+            g.turns = (g.turns + 1) % 4;
+        }
+        if item(ui, "", "Rotate left", "", true) {
+            g.turns = (g.turns + 3) % 4;
+        }
+        submenu(ui, "", &format!("Zoom · {}%", g.zoom), |ui| {
+            for zoom in [100, 110, 125, 150, 175, 200] {
+                if check(ui, g.zoom == zoom, &format!("{zoom}%"), "", true) {
+                    g.zoom = zoom;
+                }
+            }
+        });
+        submenu(ui, "", "Crop", |ui| {
+            if check(ui, g.auto_trim.is_some(), "Auto remove black bars", "", true) {
+                g.auto_trim = g.auto_trim.is_none().then_some((0, 0));
+                g.crop = None;
+            }
+            for (label, crop) in [
+                ("Original", None),
+                ("16:9", Some((16, 9))),
+                ("4:3", Some((4, 3))),
+                ("2.39:1", Some((239, 100))),
+                ("1:1", Some((1, 1))),
+            ] {
+                if check(ui, g.auto_trim.is_none() && g.crop == crop, label, "", true) {
+                    g.auto_trim = None;
+                    g.crop = crop;
+                }
+            }
+        });
+        if item(ui, "", "Reset view", "", true) {
+            a.push(Action::SetGeometry(None));
+        } else if Some(g) != v.geometry {
+            a.push(Action::SetGeometry(Some(g)));
+        }
+    });
+}
+
 fn view_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     menu_setup(ui);
     if check(ui, v.fullscreen, "Fullscreen", "F", true) {
         a.push(Action::ToggleFullscreen);
+    }
+    if check(ui, v.distraction_free, "Distraction-free mode", "", true) {
+        a.push(Action::ToggleDistractionFree);
     }
     if check(ui, v.mini, "Mini player", "Ctrl+M", true) {
         a.push(Action::ToggleMini);
@@ -1314,15 +1528,10 @@ fn view_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
         a.push(Action::FitToVideo);
     }
     submenu(ui, "", &format!("Window size · {}", window_size_label(v.window_height)), |ui| window_size_items(ui, v, a));
+    transform_menu(ui, v, a);
     ui.separator();
-    if check(ui, v.compare, "Compare with original", "B", v.has_media && v.enhance_on) {
-        a.push(Action::ToggleCompare);
-    }
     if check(ui, v.show_stats, "Statistics", "Tab", true) {
         a.push(Action::ToggleStats);
-    }
-    if item(ui, ic::SETTINGS, "Settings…", "Ctrl+P", true) {
-        a.push(Action::ToggleSettingsPanel);
     }
 }
 
@@ -1338,79 +1547,25 @@ fn help_menu(ui: &mut egui::Ui, a: &mut Vec<Action>) {
 
 fn context_menu(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     menu_setup(ui);
-    if v.has_media {
-        let (icon, label) = if v.finished {
-            (ic::REFRESH, "Replay")
-        } else if v.paused {
-            (ic::PLAY, "Play")
-        } else {
-            (ic::PAUSE, "Pause")
-        };
-        if item(ui, icon, label, "Space", true) {
-            a.push(Action::TogglePause);
+    if !v.has_media {
+        if item(ui, ic::OPEN, "Open file…", "Ctrl+O", true) {
+            a.push(Action::OpenDialog);
         }
-        if intro_active(v) && item(ui, ic::NEXT, "Skip intro", "", true) {
-            a.push(Action::SkipIntro);
-        }
-        if !v.chapters.is_empty() {
-            submenu(ui, ic::BOOKMARK, "Jump to chapter", |ui| chapter_items(ui, v, a));
-        }
-        submenu(ui, "", "Subtitles", |ui| {
-            sub_items(ui, v, a);
-            ui.separator();
-            sync_item(ui, v, a);
-        });
-        if v.audio_tracks.len() > 1 {
-            submenu(ui, "", "Audio track", |ui| {
-                for (i, label) in &v.audio_tracks {
-                    if check(ui, v.audio_track == Some(*i), label, "", true) {
-                        a.push(Action::SetAudioTrack(*i));
-                    }
-                }
-            });
-        }
-        submenu(ui, "", &format!("Speed · {}", fmt_speed(v.speed)), |ui| speed_items(ui, v, a));
-        if item(ui, "", "Screenshot", "Ctrl+S", true) {
-            a.push(Action::Screenshot);
-        }
-    } else if item(ui, ic::OPEN, "Open file…", "Ctrl+O", true) {
-        a.push(Action::OpenDialog);
+        return;
+    }
+    play_item(ui, v, a);
+    if v.seekable && !v.chapters.is_empty() {
+        submenu(ui, ic::BOOKMARK, "Chapters", |ui| chapter_items(ui, v, a));
+    }
+    if item(ui, "", "Screenshot", "Ctrl+S", true) {
+        a.push(Action::Screenshot);
     }
     ui.separator();
-    if check(ui, v.interp_on, "Frame interpolation", "I", true) {
-        a.push(Action::ToggleInterp);
-    }
-    if check(ui, v.enhance_on, "Enhancement", "E", true) {
-        a.push(Action::ToggleEnhance);
-    }
-    if item(ui, ic::SETTINGS, "Video settings…", "Ctrl+P", true) {
-        a.push(Action::ToggleSettingsPanel);
-    }
-    ui.separator();
-    if check(ui, v.lock_aspect, "Lock to video shape", "", true) {
-        a.push(Action::ToggleLockAspect);
-    }
-    if item(ui, "", "Fit window to video", "", v.has_media) {
-        a.push(Action::FitToVideo);
-    }
-    submenu(ui, "", &format!("Window size · {}", window_size_label(v.window_height)), |ui| window_size_items(ui, v, a));
-    if check(ui, v.on_top, "Always on top", "T", true) {
-        a.push(Action::ToggleOnTop);
-    }
-    if check(ui, v.show_stats, "Statistics", "Tab", true) {
-        a.push(Action::ToggleStats);
-    }
     if check(ui, v.mini, "Mini player", "Ctrl+M", true) {
         a.push(Action::ToggleMini);
     }
     if check(ui, v.fullscreen, "Fullscreen", "F", true) {
         a.push(Action::ToggleFullscreen);
-    }
-    if v.has_media {
-        ui.separator();
-        if item(ui, "", "Close file", "Ctrl+W", true) {
-            a.push(Action::Close);
-        }
     }
 }
 
@@ -1437,24 +1592,34 @@ impl Ui {
         );
         Self {
             logo,
+            tmdb_logo: None,
+            browser: browser::Browser::default(),
+            browsing: false,
+            in_player: false,
             ctx,
             state,
             renderer,
             prims: vec![],
             textures_free: vec![],
             ppp: window.scale_factor() as f32,
+            repaint_after: Duration::ZERO,
             last_activity: Instant::now(),
             toast: None,
             vol_seen: None,
             vol_changed: None,
             vol_drag: false,
             scrub: None,
-            show_settings: false,
-            tab: Tab::Video,
+            sheet: None,
+            reveal_playlist: false,
+            tab: Tab::Library,
+            other_tab: Tab::Video,
+            tmdb: tmdb::Editor::default(),
             show_about: false,
             show_keys: false,
             show_url: false,
             url: String::new(),
+            folder_notice: None,
+            time_input: None,
             thumbs: HashMap::new(),
             previews: vec![],
             preview_want: None,
@@ -1469,7 +1634,9 @@ impl Ui {
         if matches!(event, E::CursorMoved { .. } | E::MouseInput { .. } | E::MouseWheel { .. }) {
             self.last_activity = Instant::now();
         }
-        let _ = self.state.on_window_event(window, event);
+        if self.state.on_window_event(window, event).repaint && !matches!(event, E::RedrawRequested) {
+            window.request_redraw();
+        }
     }
 
     /// Short on-screen message.
@@ -1484,11 +1651,18 @@ impl Ui {
 
     /// The Audio tab is on screen (it shows a live spectrum).
     pub fn audio_tab_open(&self) -> bool {
-        self.show_settings && self.tab == Tab::Audio
+        self.sheet == Some(Sheet::Settings) && self.tab == Tab::Audio
     }
 
     pub fn toggle_settings(&mut self) {
-        self.show_settings = !self.show_settings;
+        self.set_sheet((self.sheet != Some(Sheet::Settings)).then_some(Sheet::Settings));
+    }
+
+    fn set_sheet(&mut self, sheet: Option<Sheet>) {
+        if sheet != Some(Sheet::Settings) {
+            self.tmdb.reset(&self.ctx);
+        }
+        self.sheet = sheet;
     }
 
     pub fn show_shortcuts(&mut self) {
@@ -1499,9 +1673,34 @@ impl Ui {
         self.show_url = true;
     }
 
+    pub fn folder_notice(&mut self, reason: &'static str) {
+        self.folder_notice = Some(reason);
+    }
+
+    pub fn go_to_time(&mut self) {
+        self.time_input = Some(String::new());
+    }
+
     /// A text field has the keyboard: the player's shortcuts must stay quiet.
     pub fn wants_keyboard(&self) -> bool {
-        self.show_url
+        self.show_url || self.time_input.is_some()
+            || self.tmdb.focused(&self.ctx)
+            || (self.browsing && !self.in_player && (self.browser.typing() || self.browser.modal()))
+    }
+
+    pub fn browsing(&self) -> bool {
+        self.browsing
+    }
+
+    pub fn open_library(&mut self) {
+        self.set_sheet(None);
+        self.browsing = true;
+        self.ctx.request_repaint();
+    }
+
+    pub fn reset_library(&mut self) {
+        self.browser.reset();
+        self.open_library();
     }
 
     /// Home-screen thumbnail for `path` (RGBA).
@@ -1509,6 +1708,10 @@ impl Ui {
         let img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba);
         let tex = self.ctx.load_texture(format!("thumb:{path}"), img, egui::TextureOptions::LINEAR);
         self.thumbs.insert(path.to_string(), tex);
+    }
+
+    pub fn retain_thumbs(&mut self, recent: &[String]) {
+        self.thumbs.retain(|p, _| recent.contains(p));
     }
 
     /// A seek preview frame decoded at `t` seconds.
@@ -1553,21 +1756,36 @@ impl Ui {
         if egui::Popup::is_any_open(&self.ctx) {
             return true; // egui closes it itself
         }
+        if self.folder_notice.take().is_some() {
+            return true;
+        }
+        if self.time_input.take().is_some() {
+            return true;
+        }
         if self.show_about || self.show_keys || self.show_url {
             self.show_about = false;
             self.show_keys = false;
             self.show_url = false;
             return true;
         }
-        if self.show_settings {
-            self.show_settings = false;
+        if self.sheet.is_some() {
+            self.set_sheet(None);
             return true;
         }
-        false
+        self.browsing && !self.in_player && self.browser.escape()
     }
 
     /// Run the UI for this frame; returns what the user asked for.
     pub fn run(&mut self, window: &Window, view: &View, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<Action> {
+        if view.has_media && !self.in_player {
+            self.browser.release_art();
+        }
+        if view.has_media != self.in_player {
+            // Remember independent selections on Home/Library and in the player.
+            std::mem::swap(&mut self.tab, &mut self.other_tab);
+            self.tmdb.reset(&self.ctx);
+            self.in_player = view.has_media;
+        }
         let mut input = self.state.take_egui_input(window);
         // The player owns the keyboard (Space, arrows, Tab…); egui only gets Esc
         // to close menus, unless a text field is open.
@@ -1576,7 +1794,8 @@ impl Ui {
         }
         let mut actions = vec![];
         let ctx = self.ctx.clone();
-        let out = ctx.run_ui(input, |ui| self.build(ui, view, &mut actions));
+        let mut out = ctx.run_ui(input, |ui| self.build(ui, view, &mut actions));
+        self.repaint_after = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
         self.state.handle_platform_output(window, out.platform_output);
         self.ppp = out.pixels_per_point;
         self.prims = self.ctx.tessellate(out.shapes, out.pixels_per_point);
@@ -1585,15 +1804,34 @@ impl Ui {
                 self.renderer.update_texture(device, queue, *id, delta);
             }
         }
-        self.textures_free = out.textures_delta.free.iter().copied().collect();
+        self.textures_free.extend(out.textures_delta.free.iter().copied());
+        out.textures_delta.clear();
         actions.retain(|a| match a {
+            Action::ShowLibrary => {
+                self.open_library();
+                false
+            }
+            Action::LibraryHome => {
+                self.browsing = false;
+                self.ctx.request_repaint();
+                false
+            }
             Action::ToggleSettingsPanel => {
-                self.show_settings = !self.show_settings;
+                self.toggle_settings();
+                false
+            }
+            Action::TogglePlaylistPanel => {
+                self.set_sheet((self.sheet != Some(Sheet::Playlist)).then_some(Sheet::Playlist));
+                self.reveal_playlist = self.sheet.is_some();
                 false
             }
             Action::About => {
                 self.show_about = true;
                 false
+            }
+            Action::MetadataChanged => {
+                self.browser.release_art();
+                true
             }
             Action::Shortcuts => {
                 self.show_keys = true;
@@ -1633,7 +1871,7 @@ impl Ui {
 
     fn deck_rect(&self, screen: Rect, v: &View) -> Rect {
         let m = if screen.width() < 720.0 { 14.0 } else { 22.0 };
-        let right = if self.show_settings && screen.width() > SHEET_W + 420.0 { screen.right() - SHEET_W - 32.0 } else { screen.right() - m };
+        let right = if self.sheet.is_some() && screen.width() > SHEET_W + 420.0 { screen.right() - SHEET_W - 32.0 } else { screen.right() - m };
         Rect::from_min_max(Pos2::new(screen.left() + m, screen.bottom() - 10.0 - DECK_H), Pos2::new(right, screen.bottom() - 10.0))
             .translate(Vec2::new(0.0, if v.mini { 4.0 } else { 0.0 }))
     }
@@ -1646,7 +1884,7 @@ impl Ui {
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let popup = egui::Popup::is_any_open(&ctx);
         let idle = self.last_activity.elapsed() > HIDE_AFTER;
-        let modal = self.show_about || self.show_keys || self.show_url;
+        let modal = self.show_about || self.show_keys || self.show_url || self.time_input.is_some() || self.folder_notice.is_some();
 
         // volume display when the level changes by key or wheel
         let vol = (v.volume, v.muted);
@@ -1655,10 +1893,14 @@ impl Ui {
         }
         self.vol_seen = Some(vol);
 
+        if self.sheet == Some(Sheet::Playlist) && (!v.has_media || v.playlist.files.is_empty()) {
+            self.sheet = None;
+        }
         let deck = self.deck_rect(screen, v);
         let title = Rect::from_min_size(screen.min, Vec2::new(screen.width(), TITLE_H));
-        let over_chrome = pointer.is_some_and(|p| title.contains(p) || deck.expand(10.0).contains(p));
-        let show = !v.has_media || v.paused || !idle || over_chrome || popup || modal || self.scrub.is_some() || self.show_settings;
+        let over_chrome = pointer.is_some_and(|p| title.contains(p) || deck.expand(10.0).contains(p))
+            && (!v.distraction_free || ctx.input(|i| i.pointer.any_down()));
+        let show = !v.has_media || v.paused || !idle || over_chrome || popup || modal || self.scrub.is_some() || self.sheet.is_some();
         let alpha = ctx.animate_value_with_time(id("chrome"), if show { 1.0 } else { 0.0 }, 0.22);
 
         if !v.has_media {
@@ -1673,8 +1915,13 @@ impl Ui {
             p.add(gradient(Rect::from_min_max(Pos2::new(screen.left(), screen.bottom() - 220.0), screen.max), black(0.0), black(0.72 * alpha)));
         }
         if !v.has_media {
-            self.home(ui, v, screen, a);
+            if self.browsing {
+                self.browser.show(ui, v, screen, a);
+            } else {
+                self.home(ui, v, screen, a);
+            }
         }
+        self.browser.preview.end_frame();
         if v.has_media {
             self.subtitles(ui, v, screen, deck, alpha);
         }
@@ -1687,10 +1934,10 @@ impl Ui {
                 }
             });
         }
-        if v.has_media && !v.mini && intro_active(v) {
+        if v.has_media && !v.distraction_free && !v.mini && intro_active(v) {
             self.skip_intro_button(ui, deck, a);
         }
-        if v.has_media && alpha < 0.99 && v.duration > 0.0 {
+        if v.has_media && !v.distraction_free && alpha < 0.99 && v.duration > 0.0 {
             // immersive: a hairline of progress
             let p = ui.painter();
             let line = Rect::from_min_max(Pos2::new(screen.left(), screen.bottom() - 3.0), screen.max);
@@ -1698,8 +1945,8 @@ impl Ui {
             let f = (v.pos / v.duration).clamp(0.0, 1.0) as f32;
             p.rect_filled(line.with_max_x(line.left() + line.width() * f), 0.0, accent(1.0 - alpha));
         }
-        if self.show_settings {
-            self.settings_sheet(&ctx, v, screen, a);
+        if let Some(sheet) = self.sheet {
+            self.side_sheet(&ctx, v, screen, a, sheet);
         }
         if v.show_stats && v.has_media {
             stats_card(&ctx, v, screen, alpha);
@@ -1711,7 +1958,9 @@ impl Ui {
         }
 
         // Hide the cursor over playing video once the mouse rests.
-        if v.has_media && !v.paused && idle && !over_chrome && !popup && !self.show_settings && !modal {
+        if v.has_media && !v.paused && idle && !over_chrome && !popup && self.sheet.is_none() && !modal
+            && !v.connecting && !v.buffering && v.media_error.is_none()
+        {
             ctx.set_cursor_icon(CursorIcon::None);
         }
     }
@@ -1735,11 +1984,18 @@ impl Ui {
         let st = &v.sub_style;
         // raising the subtitles past the controls' reach needs no extra lift
         let lift = (lift - vid.height() * (st.pos - 0.05)).max(0.0);
-        let text: Vec<&str> = v.sub_now.iter().filter(|e| e.images.is_empty() && !e.text.is_empty()).map(|e| e.text.as_str()).collect();
-        if !text.is_empty() {
+        for top in [false, true] {
+            let text: Vec<&str> = v.sub_now.iter().filter(|e| e.top == top && e.images.is_empty() && !e.text.is_empty()).map(|e| e.text.as_str()).collect();
+            if text.is_empty() {
+                continue;
+            }
             let size = (vid.height() * 0.058 * st.size).clamp(12.0, 110.0);
-            let bottom = vid.bottom() - vid.height() * st.pos - lift;
-            draw_sub_text(&p, &text.join("\n"), st, size, vid.center().x, bottom, vid.width() * 0.86);
+            let y = if top {
+                (vid.top() + vid.height() * 0.05).max(screen.top() + (TITLE_H + 8.0) * chrome)
+            } else {
+                vid.bottom() - vid.height() * st.pos - lift
+            };
+            draw_sub_text(&p, &text.join("\n"), st, size, vid.center().x, y, vid.width() * 0.86, top);
         }
 
         for e in v.sub_now.iter().filter(|e| !e.images.is_empty()) {
@@ -1781,7 +2037,7 @@ impl Ui {
                 a.push(Action::VolumeBy(step));
             }
         }
-        r.context_menu(|ui| context_menu(ui, v, a));
+        r.context_menu(|ui| scroll_menu(ui, |ui| context_menu(ui, v, a)));
     }
 
     // ---- title bar: logo, menus, file name, window buttons. Dragging it
@@ -1804,34 +2060,38 @@ impl Ui {
         } else {
             &[(1, "Minimize"), (2, if v.maximized { "Restore" } else { "Maximize" }), (0, "Close")]
         };
-        let buttons_w = if fs { 2.0 * 46.0 } else { 3.0 * 46.0 };
-        let compact = bar.width() < 640.0;
-        let mut used_right = bar.left() + 8.0;
+        let first_light = bar.right() - 23.0 - (lights.len() - 1) as f32 * 24.0;
+        let settings = Rect::from_center_size(Pos2::new(first_light - 40.0, bar.center().y), Vec2::splat(32.0));
+        let button = deck_icon(ui, settings, Ico::Sliders, self.sheet == Some(Sheet::Settings), "w_settings");
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Settings"));
+        if button.on_hover_text("Settings  Ctrl+P").clicked() {
+            a.push(Action::ToggleSettingsPanel);
+        }
+
+        let compact = bar.width() < 520.0;
         if !compact {
-            // logo mark
             let logo = Rect::from_center_size(Pos2::new(bar.left() + 25.0, bar.center().y), Vec2::splat(20.0));
             p.image(self.logo.id(), logo, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-
-            let menus = Rect::from_min_max(Pos2::new(bar.left() + 44.0, bar.top()), Pos2::new(bar.right() - buttons_w - 8.0, bar.bottom()));
-            used_right = ui
-                .scope_builder(UiBuilder::new().max_rect(menus).layout(Layout::left_to_right(Align::Center)), |ui| {
-                    egui::MenuBar::new()
-                        .ui(ui, |ui| -> f32 {
-                            ui.spacing_mut().button_padding = Vec2::new(10.0, 6.0);
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            ui.style_mut().visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, white(0.84));
-                            ui.menu_button("File", |ui| file_menu(ui, v, a));
-                            ui.menu_button("Playback", |ui| playback_menu(ui, v, a));
-                            ui.menu_button("Video", |ui| video_menu(ui, v, a));
-                            ui.menu_button("Audio", |ui| audio_menu(ui, v, a));
-                            ui.menu_button("Subtitles", |ui| subtitles_menu(ui, v, a));
-                            ui.menu_button("View", |ui| view_menu(ui, v, a));
-                            ui.menu_button("Help", |ui| help_menu(ui, a)).response.rect.right()
-                        })
-                        .inner
-                })
-                .inner;
         }
+        let menus = bar.with_min_x(bar.left() + if compact { 8.0 } else { 44.0 }).with_max_x(settings.left() - 8.0);
+        let used_right = ui.scope_builder(UiBuilder::new().max_rect(menus).layout(Layout::left_to_right(Align::Center)), |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.spacing_mut().button_padding = Vec2::new(10.0, 6.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.style_mut().visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, white(0.84));
+                let mut entries = |ui: &mut egui::Ui| {
+                    ui.menu_button("File", |ui| scroll_menu(ui, |ui| file_menu(ui, v, a)));
+                    ui.menu_button("Playback", |ui| scroll_menu(ui, |ui| playback_menu(ui, v, a)));
+                    ui.menu_button("View", |ui| scroll_menu(ui, |ui| view_menu(ui, v, a)));
+                    ui.menu_button("Help", |ui| help_menu(ui, a)).response.rect.right()
+                };
+                if compact {
+                    ui.menu_button("Menu", entries).response.rect.right()
+                } else {
+                    entries(ui)
+                }
+            }).inner
+        }).inner;
 
         // window buttons: red close, yellow minimize, green maximize/fullscreen
         const LIGHT_SALTS: [&str; 3] = ["w_close", "w_min", "w_max"];
@@ -1840,9 +2100,8 @@ impl Ui {
             Color32::from_rgb(254, 188, 46),
             Color32::from_rgb(40, 200, 64),
         ];
-        let n = lights.len() as f32;
         for (i, &(kind, tip)) in lights.iter().enumerate() {
-            let x = bar.right() - 23.0 - (n - 1.0 - i as f32) * 24.0;
+            let x = first_light + i as f32 * 24.0;
             let rect = Rect::from_center_size(Pos2::new(x, bar.center().y), Vec2::splat(26.0));
             let r = ui.interact(rect, id(LIGHT_SALTS[kind as usize]), Sense::click()).on_hover_text(tip);
             let p = ui.painter();
@@ -1876,7 +2135,7 @@ impl Ui {
         }
 
         // file name, centred in the free space between menus and the buttons
-        let free = Rect::from_min_max(Pos2::new(used_right + 16.0, bar.top()), Pos2::new(bar.right() - buttons_w - 16.0, bar.bottom()));
+        let free = bar.with_min_x(used_right + 16.0).with_max_x(settings.left() - 16.0);
         if free.width() > 60.0 {
             let name = if v.has_media { v.name.as_str() } else { "Motio" };
             let g = elided(&p, name, regular(13.0), white(0.66), free.width());
@@ -1905,7 +2164,7 @@ impl Ui {
     }
 
     // ---- the control deck: one glass row.
-    // [−10][play][+30] time [timeline] −remain [fps][enhance] | mute vol settings mini full
+    // [−10][play][+30] time [timeline] −remain [fps][enhance] | mute vol captions mini full
     /// Controls over the bottom of the video, no panel: times above a
     /// full-width timeline, then one row of plain icons. Readability comes
     /// from the bottom scrim.
@@ -1920,9 +2179,23 @@ impl Ui {
         let shown_pos = self.scrub.unwrap_or(v.pos);
         let ty = deck.top() + 9.0;
         let g_now = p.layout_no_wrap(fmt_time(shown_pos, long), medium(13.0), TEXT);
-        let g_dur = p.layout_no_wrap(fmt_time(v.duration, long), medium(13.0), white(0.72));
+        let total = if v.duration > 0.0 { fmt_time(v.duration, long) } else { "Live".to_owned() };
+        let g_dur = p.layout_no_wrap(total, medium(13.0), white(0.72));
         place(&p, g_now, deck.left() + 2.0, ty, TEXT);
         place(&p, g_dur.clone(), deck.right() - 2.0 - g_dur.size().x, ty, white(0.72));
+        let multiple = v.playlist.files.len() > 1;
+        if multiple {
+            let text = format!("Playlist  {} / {}", v.playlist.index + 1, v.playlist.files.len());
+            let g = p.layout_no_wrap(text, medium(12.5), TEXT);
+            let rect = Rect::from_center_size(Pos2::new(deck.center().x, ty), Vec2::new(g.size().x + 16.0, 22.0));
+            let r = hit(ui, rect, "d_playlist");
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Playlist"));
+            let color = if self.sheet == Some(Sheet::Playlist) { ACCENT_TEXT } else if r.hovered() { TEXT } else { white(0.8) };
+            place(&p, g, rect.left() + 8.0, ty, color);
+            if r.clicked() {
+                a.push(Action::TogglePlaylistPanel);
+            }
+        }
 
         // row 3: controls (laid out before the timeline so its preview card
         // paints on top)
@@ -1933,13 +2206,14 @@ impl Ui {
         let fps_w = 8.0 + g_fps.size().x + 6.0 + 10.0 + 8.0;
         let g_speed = p.layout_no_wrap(fmt_speed(v.speed), medium(13.5), TEXT);
         let speed_w = 8.0 + g_speed.size().x + 8.0;
-        let compact = self.show_settings || v.mini;
-        let mut show_pip = !self.show_settings;
-        let mut show_skip = true;
+        let compact = self.sheet.is_some() || v.mini;
+        let mut show_pip = self.sheet.is_none();
+        let mut show_skip = v.seekable;
         let mut show_fps = !compact;
-        let mut show_speed = !v.mini;
+        let mut show_speed = v.seekable && !v.mini;
         let need = |pip: bool, skip: bool, fps: bool, speed: bool| {
-            B + if skip { 2.0 * B } else { 0.0 } + B + 84.0 + if fps { fps_w + 4.0 } else { 0.0 } + if speed { speed_w + 4.0 } else { 0.0 } + 4.0 * B + if pip { B } else { 0.0 }
+            let transport = if multiple { 3.0 * B } else { B };
+            transport + if skip { 2.0 * B } else { 0.0 } + B + 84.0 + if fps { fps_w + 4.0 } else { 0.0 } + if speed { speed_w + 4.0 } else { 0.0 } + 3.0 * B + if pip { B } else { 0.0 }
         };
         if need(show_pip, show_skip, show_fps, show_speed) > deck.width() {
             show_pip = false;
@@ -1954,8 +2228,24 @@ impl Ui {
             show_skip = false;
         }
 
-        // left: play, skip, volume
+        let neighbour = |ui: &mut egui::Ui, x, step, icon, salt: &str, name: &str| {
+            let Some(i) = v.playlist.neighbour(step) else {
+                draw_icon(ui.painter(), icon, sq(x).center(), 18.0, white(0.3));
+                return false;
+            };
+            let r = deck_icon(ui, sq(x), icon, false, salt);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+            r.on_hover_ui(|ui| {
+                ui.label(format!("{name} · {}", file_name(&v.playlist.files[i])));
+            }).clicked()
+        };
         let mut x = deck.left() - 8.0;
+        if multiple {
+            if neighbour(ui, x, -1, Ico::Previous, "d_prev", "Previous file") {
+                a.push(Action::Prev);
+            }
+            x += B;
+        }
         let r = hit(ui, sq(x), "d_play");
         let c = if r.hovered() { Color32::WHITE } else { white(0.92) };
         if v.finished {
@@ -1967,6 +2257,12 @@ impl Ui {
             a.push(Action::TogglePause);
         }
         x += B;
+        if multiple {
+            if neighbour(ui, x, 1, Ico::Skip, "d_next", "Next file") {
+                a.push(Action::Next);
+            }
+            x += B;
+        }
         if show_skip {
             if deck_icon(ui, sq(x), Ico::Back10, false, "d_back").on_hover_text("Back 10 s").clicked() {
                 a.push(Action::SeekBy(-10.0));
@@ -1983,22 +2279,24 @@ impl Ui {
             a.push(Action::ToggleMute);
         }
         x += B;
-        let zone = Rect::from_min_max(Pos2::new(x - B, cy - B / 2.0), Pos2::new(x + 86.0, cy + B / 2.0));
+        // At minimum width keep the volume slider clear of the right-hand controls.
+        let rail_w = (deck.right() - 3.0 * B - x).clamp(0.0, 76.0);
+        let zone = Rect::from_min_max(Pos2::new(x - B, cy - B / 2.0), Pos2::new(x + rail_w + 4.0, cy + B / 2.0));
         let near = ui.rect_contains_pointer(zone) || self.vol_drag;
         let open = ui.ctx().animate_bool_with_time(id("d_vol_open"), near, 0.15);
-        if open > 0.01 {
-            let rail = Rect::from_min_max(Pos2::new(x + 2.0, cy - 10.0), Pos2::new(x + 2.0 + 76.0 * open, cy + 10.0));
+        if open > 0.01 && rail_w > 12.0 {
+            let rail = Rect::from_min_max(Pos2::new(x + 2.0, cy - 10.0), Pos2::new(x + 2.0 + rail_w * open, cy + 10.0));
             let r = ui.interact(rail, id("d_vol"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
             if let Some(pp) = r.interact_pointer_pos() {
                 if r.dragged() || r.clicked() || r.is_pointer_button_down_on() {
-                    a.push(Action::SetVolume(((pp.x - rail.left()) / 76.0).clamp(0.0, 1.0)));
+                    a.push(Action::SetVolume(((pp.x - rail.left()) / rail_w).clamp(0.0, 1.0)));
                 }
             }
             self.vol_drag = r.dragged() || r.is_pointer_button_down_on();
             let level = if v.muted { 0.0 } else { v.volume.min(1.0) };
             let track = Rect::from_min_size(Pos2::new(rail.left(), cy - 1.5), Vec2::new(rail.width(), 3.0));
             p.rect_filled(track, CornerRadius::same(2), white(0.25 * open));
-            let fill_w = (76.0 * level).min(rail.width());
+            let fill_w = (rail_w * level).min(rail.width());
             p.rect_filled(track.with_max_x(track.left() + fill_w), CornerRadius::same(2), white(open));
             if open > 0.9 {
                 p.circle_filled(Pos2::new(track.left() + fill_w, cy), 5.5, Color32::WHITE);
@@ -2012,7 +2310,7 @@ impl Ui {
             }
         }
 
-        // right: fps menu, enhance, settings, mini, fullscreen
+        // right: speed, fps menu, enhance, captions, mini, fullscreen
         let mut rx = deck.right() + 8.0;
         rx -= B;
         if deck_icon(ui, sq(rx), if v.fullscreen { Ico::Unfull } else { Ico::Full }, false, "d_full").on_hover_text("Fullscreen  F").clicked() {
@@ -2023,10 +2321,6 @@ impl Ui {
             if deck_icon(ui, sq(rx), Ico::Pip, v.mini, "d_mini").on_hover_text("Mini player  Ctrl+M").clicked() {
                 a.push(Action::ToggleMini);
             }
-        }
-        rx -= B;
-        if deck_icon(ui, sq(rx), Ico::Sliders, self.show_settings, "d_settings").on_hover_text("Video settings  Ctrl+P").clicked() {
-            a.push(Action::ToggleSettingsPanel);
         }
         rx -= B;
         let cc_on = v.sub != SubSel::Off;
@@ -2102,6 +2396,15 @@ impl Ui {
     }
 
     fn seek_bar(&mut self, ui: &mut egui::Ui, v: &View, track: Rect, screen: Rect, a: &mut Vec<Action>) {
+        if !v.seekable || v.duration <= 0.0 {
+            self.scrub = None;
+            let rail = Rect::from_center_size(track.center(), Vec2::new(track.width(), 3.0));
+            ui.painter().rect_filled(rail, 2.0, white(0.2));
+            if v.duration > 0.0 {
+                ui.painter().rect_filled(rail.with_max_x(rail.left() + rail.width() * (v.pos / v.duration).clamp(0.0, 1.0) as f32), 2.0, ACCENT);
+            }
+            return;
+        }
         let r = ui.interact(track, id("seek"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
         let dur = v.duration.max(0.001);
         let t_at = |x: f32| (((x - track.left()) / track.width()).clamp(0.0, 1.0) as f64) * dur;
@@ -2149,6 +2452,25 @@ impl Ui {
             let played = seg.intersect(Rect::from_min_max(seg.min, Pos2::new(x_pos, seg.bottom())));
             if played.width() > 0.0 {
                 p.rect_filled(played, cr, ACCENT);
+            }
+        }
+        if let Some(marks) = &v.bookmarks {
+            for &ms in marks {
+                let t = ms as f64 / 1000.0;
+                if t < dur {
+                    p.circle_filled(Pos2::new(fx(t), cy), 2.5, TEXT);
+                }
+            }
+        }
+        let loop_marker = |t: f64| {
+            p.vline(fx(t.clamp(0.0, dur)), (cy - 6.0)..=(cy + 6.0), Stroke::new(2.0, ACCENT_2));
+        };
+        match v.ab_loop {
+            crate::AbLoop::Off => {}
+            crate::AbLoop::Start(t) => loop_marker(t),
+            crate::AbLoop::Active(start, end) => {
+                loop_marker(start);
+                loop_marker(end);
             }
         }
         // knob
@@ -2214,6 +2536,7 @@ impl Ui {
             if age > TOAST_FOR {
                 self.toast = None;
             } else {
+                ctx.request_repaint_after((TOAST_FOR - age).saturating_sub(Duration::from_millis(300)));
                 let fade = (1.0 - (age.as_secs_f32() - (TOAST_FOR.as_secs_f32() - 0.3)).max(0.0) / 0.3).clamp(0.0, 1.0);
                 let gt = p.layout_no_wrap(title.clone(), semibold(13.5), TEXT.gamma_multiply(fade));
                 let gd = (!detail.is_empty()).then(|| p.layout_no_wrap(detail.clone(), regular(13.5), white(0.55 * fade)));
@@ -2234,9 +2557,10 @@ impl Ui {
         }
         if let Some(t) = self.vol_changed {
             let age = t.elapsed();
-            if age > VOL_FOR || !v.has_media {
+            if age > VOL_FOR || !v.has_media || v.distraction_free {
                 self.vol_changed = None;
             } else {
+                ctx.request_repaint_after((VOL_FOR - age).saturating_sub(Duration::from_millis(250)));
                 let fade = (1.0 - (age.as_secs_f32() - (VOL_FOR.as_secs_f32() - 0.25)).max(0.0) / 0.25).clamp(0.0, 1.0);
                 let rect = Rect::from_center_size(Pos2::new(screen.right() - 40.0 - 24.0, screen.center().y), Vec2::new(48.0, 196.0));
                 frost(rect, 24.0, fade);
@@ -2262,7 +2586,7 @@ impl Ui {
                     ui.add_space(side);
                     ui.vertical(|ui| {
                         ui.set_width(body.width() - 2.0 * side);
-                        self.home_body(ui, v, a);
+                        Self::home_body(ui, &v.library, &self.thumbs, a);
                     });
                 });
                 ui.add_space(32.0);
@@ -2270,12 +2594,12 @@ impl Ui {
         });
     }
 
-    fn home_body(&mut self, ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
+    fn home_body(ui: &mut egui::Ui, library: &[LibItem], thumbs: &HashMap<String, TextureHandle>, a: &mut Vec<Action>) {
         let width = ui.available_width();
-        let cont: Vec<&LibItem> = v.library.iter().filter(|i| i.resume > 1.0).take(if width > 860.0 { 3 } else { 2 }).collect();
+        let cont: Vec<&LibItem> = library.iter().filter(|i| i.resume > 1.0).take(if width > 860.0 { 3 } else { 2 }).collect();
 
         // header: title + open buttons
-        let narrow = width < 760.0;
+        let narrow = width < 950.0;
         let header = |ui: &mut egui::Ui, a: &mut Vec<Action>| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -2291,8 +2615,13 @@ impl Ui {
         };
         let buttons = |ui: &mut egui::Ui, a: &mut Vec<Action>, rtl: bool| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            let all = [(ic::OPEN, "Open file", true, Action::OpenDialog), (ic::FOLDER, "Open folder", false, Action::OpenFolder), (ic::LINK, "Open URL", false, Action::OpenUrlDialog)];
-            let order: [usize; 3] = if rtl { [2, 1, 0] } else { [0, 1, 2] };
+            let all = [
+                (ic::OPEN, "Open file", true, Action::OpenDialog),
+                (ic::FOLDER, "Open folder", false, Action::OpenFolder),
+                (ic::LINK, "Open URL", false, Action::OpenUrlDialog),
+                (ic::RECENT, "Library", false, Action::ShowLibrary),
+            ];
+            let order = if rtl { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
             for i in order {
                 let (icon, label, primary, act) = &all[i];
                 if action_button(ui, icon, label, *primary).clicked() {
@@ -2303,7 +2632,7 @@ impl Ui {
         if narrow {
             header(ui, a);
             ui.add_space(16.0);
-            ui.horizontal(|ui| buttons(ui, a, false));
+            ui.horizontal_wrapped(|ui| buttons(ui, a, false));
         } else {
             ui.horizontal(|ui| {
                 header(ui, a);
@@ -2311,10 +2640,11 @@ impl Ui {
             });
         }
 
-        if v.library.is_empty() {
+        if library.is_empty() {
             ui.add_space(32.0);
-            let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 300.0), Sense::click());
-            let r = r.on_hover_cursor(CursorIcon::PointingHand);
+            let (_, rect) = ui.allocate_space(Vec2::new(width, 300.0));
+            let r = ui.interact(rect, id("empty_open"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Open file"));
             let p = ui.painter();
             p.rect_filled(rect, CornerRadius::same(18), white(if r.hovered() { 0.035 } else { 0.02 }));
             p.rect_stroke(rect, CornerRadius::same(18), Stroke::new(1.0, white(0.1)), StrokeKind::Inside);
@@ -2335,7 +2665,7 @@ impl Ui {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for it in &cont {
-                    self.card(ui, it, cw, a);
+                    Self::card(ui, it, thumbs.get(&it.path), cw, a);
                 }
             });
         }
@@ -2352,26 +2682,34 @@ impl Ui {
         ui.add_space(8.0);
         let (line, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
         ui.painter().rect_filled(line, 0.0, white(0.07));
-        for (i, it) in v.library.iter().enumerate() {
-            let (rect, r) = ui.allocate_exact_size(Vec2::new(width, 48.0), Sense::click());
-            let r = r.on_hover_cursor(CursorIcon::PointingHand);
+        for (i, it) in library.iter().enumerate() {
+            let (row_id, rect) = ui.allocate_space(Vec2::new(width, 48.0));
+            let mut open = rect;
+            open.max.x -= 44.0;
+            let r = ui.interact(open, row_id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let remove = Rect::from_center_size(rect.right_center() - Vec2::new(22.0, 0.0), Vec2::splat(34.0));
+            let x = hit(ui, remove, &format!("recent_remove_{i}")).on_hover_text("Remove from history");
+            x.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Remove {} from history", file_name(&it.path))));
             let p = ui.painter();
+            draw_icon(p, Ico::Close, remove.center(), 14.0, white(if x.hovered() { 1.0 } else { 0.55 }));
             if r.hovered() {
-                p.rect_filled(rect, CornerRadius::same(10), white(0.05));
+                p.rect_filled(open, CornerRadius::same(10), white(0.05));
             }
-            if r.clicked() {
+            if x.clicked() {
+                a.push(Action::RemoveRecent(it.path.clone()));
+            } else if r.clicked() {
                 a.push(Action::Open(it.path.clone()));
             }
             let cy = rect.center().y;
             let wide = width > 900.0;
             // fixed columns from the right
-            let when_w = 110.0;
             let fmt_w = if wide { 170.0 } else { 0.0 };
             let dur_w = 80.0;
-            let mut rx = rect.right() - 14.0;
-            let when = fmt_when(it.opened);
-            p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, &when, regular(13.5), white(0.55));
-            rx -= when_w;
+            let mut rx = open.right() - 14.0;
+            if width > 440.0 {
+                p.text(Pos2::new(rx, cy), Align2::RIGHT_CENTER, fmt_when(it.opened), regular(13.5), white(0.55));
+                rx -= 110.0;
+            }
             if wide {
                 if let Some(f) = &it.format {
                     p.text(Pos2::new(rx - fmt_w, cy), Align2::LEFT_CENTER, f, regular(13.5), white(0.55));
@@ -2386,8 +2724,6 @@ impl Ui {
             draw_icon(p, Ico::Film, Pos2::new(lx + 9.0, cy), 18.0, white(0.55));
             let avail = rx - (lx + 30.0);
             let (name_w, folder_w) = if wide { (avail * 0.58, avail * 0.42 - 16.0) } else { (avail, 0.0) };
-            let sc = if i < 9 { format!("{}", i + 1) } else { String::new() };
-            let _ = sc;
             let g = elided(p, &file_name(&it.path), regular(13.5), TEXT, name_w);
             p.galley(Pos2::new(lx + 30.0, cy - g.size().y / 2.0), g, TEXT);
             if folder_w > 40.0 {
@@ -2397,14 +2733,14 @@ impl Ui {
         }
     }
 
-    fn card(&mut self, ui: &mut egui::Ui, it: &LibItem, w: f32, a: &mut Vec<Action>) {
+    fn card(ui: &mut egui::Ui, it: &LibItem, thumb: Option<&TextureHandle>, w: f32, a: &mut Vec<Action>) {
         let img_h = w * 9.0 / 16.0;
         let (rect, r) = ui.allocate_exact_size(Vec2::new(w, img_h + 58.0), Sense::click());
         let r = r.on_hover_cursor(CursorIcon::PointingHand);
         let img = Rect::from_min_size(rect.min, Vec2::new(w, img_h));
         let hov = ui.ctx().animate_bool_with_time(id(&format!("card{}", it.path)), r.hovered(), 0.12);
         let p = ui.painter();
-        if let Some(tex) = self.thumbs.get(&it.path) {
+        if let Some(tex) = thumb {
             // cover-crop the thumbnail into 16:9
             let [tw, th] = tex.resolution();
             let (tw, th) = (tw as f32, th as f32);
@@ -2451,8 +2787,8 @@ impl Ui {
         }
     }
 
-    // ---- settings side sheet
-    fn settings_sheet(&mut self, ctx: &egui::Context, v: &View, screen: Rect, a: &mut Vec<Action>) {
+    // ---- shared settings and playlist side sheet
+    fn side_sheet(&mut self, ctx: &egui::Context, v: &View, screen: Rect, a: &mut Vec<Action>, sheet: Sheet) {
         let w = SHEET_W.min(screen.width() - 32.0);
         let rect = Rect::from_min_max(Pos2::new(screen.right() - 16.0 - w, screen.top() + TITLE_H + 8.0), Pos2::new(screen.right() - 16.0, screen.bottom() - 16.0));
         let mut s = v.settings.clone();
@@ -2470,10 +2806,12 @@ impl Ui {
                     ui.set_width(rect.width() - 32.0);
                     ui.set_height(rect.height() - 32.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Settings").font(semibold(16.0)).color(TEXT));
+                        let title = if sheet == Sheet::Playlist { "Playlist" } else { "Settings" };
+                        ui.label(RichText::new(title).font(semibold(16.0)).color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                             let resp = hit(ui, r, "sheet_close");
+                            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Close {title}")));
                             draw_icon(ui.painter(), Ico::Close, r.center(), 16.0, white(0.8));
                             if resp.clicked() {
                                 close = true;
@@ -2481,7 +2819,17 @@ impl Ui {
                         });
                     });
                     ui.add_space(10.0);
-                    segmented(ui, &mut tab, &[(Tab::Video, "Video"), (Tab::Audio, "Audio"), (Tab::Subs, "Subtitles"), (Tab::Info, "Info")], 28.0);
+                    if sheet == Sheet::Playlist {
+                        playlist_items(ui, &v.playlist, &v.playlist_durations, v.duration, self.reveal_playlist, a);
+                        self.reveal_playlist = false;
+                        return;
+                    }
+                    let subs = if v.has_media && ui.available_width() < 308.0 { "Subs" } else { "Subtitles" };
+                    let tabs = [(Tab::Video, "Video"), (Tab::Audio, "Audio"), (Tab::Subs, subs), (Tab::Library, "Library"), (Tab::Info, "Info")];
+                    let visible = if v.has_media { &tabs[..] } else { &tabs[..4] };
+                    if segmented(ui, &mut tab, visible, 28.0) && tab != Tab::Library {
+                        self.tmdb.reset(ctx);
+                    }
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical().id_salt(tab as u8).auto_shrink([false, false]).show(ui, |ui| {
                         ui.set_width(rect.width() - 32.0);
@@ -2489,6 +2837,7 @@ impl Ui {
                             Tab::Video => video_tab(ui, v, &mut s, a),
                             Tab::Audio => audio_tab(ui, v, a),
                             Tab::Subs => subs_tab(ui, v, a),
+                            Tab::Library => self.tmdb.show(ui, a),
                             Tab::Info => info_tab(ui, v),
                         }
                     });
@@ -2496,7 +2845,7 @@ impl Ui {
         });
         self.tab = tab;
         if close {
-            self.show_settings = false;
+            self.set_sheet(None);
         }
         if s != v.settings {
             a.push(Action::Settings(s));
@@ -2515,10 +2864,62 @@ impl Ui {
             ui.add(Button::new(RichText::new(label).font(semibold(13.0)).color(fg)).fill(if primary { ACCENT } else { white(0.08) }).corner_radius(9).min_size(Vec2::new(88.0, 34.0)))
                 .clicked()
         };
+        if v.connecting || v.media_error.is_some() {
+            let m = egui::Modal::new(id("open_status")).frame(frame).backdrop_color(black(0.45)).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 76.0).clamp(200.0, 320.0));
+                if let Some(message) = &v.media_error {
+                    ui.label(RichText::new(message).size(14.0).color(TEXT));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Connecting…").size(14.0).color(TEXT));
+                    });
+                }
+                ui.add_space(14.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if v.media_error.is_some() && close_btn(ui, "Retry", true) {
+                        a.push(Action::RetryOpen);
+                    }
+                    if close_btn(ui, "Cancel", false) {
+                        a.push(Action::CancelOpen);
+                    }
+                });
+            });
+            if m.should_close() {
+                a.push(Action::CancelOpen);
+            }
+            return;
+        }
+        if v.buffering {
+            egui::Area::new(id("buffering")).anchor(Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Foreground).show(ctx, |ui| {
+                Frame::new().fill(pop_fill()).corner_radius(12).inner_margin(12).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Buffering…").color(TEXT));
+                        if close_btn(ui, "Cancel", false) {
+                            a.push(Action::Close);
+                        }
+                    });
+                });
+            });
+        }
+        if let Some(reason) = self.folder_notice {
+            let m = egui::Modal::new(id("folder_notice")).frame(frame).show(ctx, |ui| {
+                ui.label(RichText::new(reason).color(TEXT));
+                ui.add_space(12.0);
+                action_button(ui, ic::FOLDER, "Open folder", true).clicked()
+            });
+            if m.inner {
+                a.push(Action::OpenFolder);
+            }
+            if m.inner || m.should_close() {
+                self.folder_notice = None;
+            }
+        }
         if self.show_about {
             let mut close = false;
             let m = egui::Modal::new(id("about")).frame(frame).backdrop_color(black(0.45)).show(ctx, |ui| {
-                ui.set_width(400.0);
+                ui.set_width((ctx.content_rect().width() - 56.0).clamp(220.0, 400.0));
                 ui.horizontal(|ui| {
                     let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
                     let p = ui.painter();
@@ -2548,6 +2949,13 @@ impl Ui {
                         ui.label(RichText::new(val).size(13.0).color(dim()));
                     });
                 }
+                ui.add_space(10.0);
+                let logo = self.tmdb_logo.get_or_insert_with(|| ctx.load_texture(
+                    "tmdb", egui::ColorImage::from_rgba_premultiplied([274, 36], include_bytes!("../assets/tmdb.rgba")),
+                    egui::TextureOptions::LINEAR,
+                ));
+                ui.image((logo.id(), Vec2::new(91.33, 12.0)));
+                ui.label(RichText::new("This product uses the TMDB API but is not endorsed or certified by TMDB.").size(13.0).color(TEXT));
                 ui.add_space(18.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = close_btn(ui, "Close", false));
             });
@@ -2558,7 +2966,7 @@ impl Ui {
         if self.show_keys {
             let mut close = false;
             let m = egui::Modal::new(id("keys")).frame(frame).backdrop_color(black(0.45)).show(ctx, |ui| {
-                ui.set_width(660.0);
+                ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 660.0));
                 ui.label(RichText::new("Keyboard shortcuts").font(semibold(18.0)).color(TEXT));
                 ui.add_space(14.0);
                 let keys: [&[(&str, &str)]; 2] = [
@@ -2568,7 +2976,9 @@ impl Ui {
                         ("Ctrl+← →", "Seek 30 seconds"),
                         ("Home", "Go to start"),
                         ("S", "Stop"),
-                        ("PgUp PgDn", "Previous, next file"),
+                        ("PgUp PgDn / N", "Previous, next file"),
+                        (",  /  .", "Previous, next frame"),
+                        ("Ctrl+G", "Go to time"),
                         ("↑ ↓", "Volume"),
                         ("M", "Mute"),
                         ("[ ]  Backspace", "Speed, normal speed"),
@@ -2579,19 +2989,21 @@ impl Ui {
                     &[
                         ("I", "Frame interpolation"),
                         ("E", "Enhancement"),
-                        ("Ctrl+P", "Video settings"),
+                        ("Ctrl+P", "Settings"),
                         ("F", "Fullscreen"),
                         ("Ctrl+M", "Mini player"),
                         ("T", "Always on top"),
                         ("Tab", "Statistics"),
                         ("B", "Compare with original"),
+                        ("L", "Set A, B, clear loop"),
+                        ("Ctrl+B", "Add bookmark"),
                         ("Ctrl+S", "Screenshot"),
                         ("Ctrl+O / Ctrl+U", "Open file / URL"),
                         ("1 – 9", "Open recent file"),
                     ],
                 ];
-                ui.columns(2, |cols| {
-                    for (col, list) in cols.iter_mut().zip(keys) {
+                egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 180.0).max(36.0)).show(ui, |ui| {
+                    let column = |col: &mut egui::Ui, list: &[(&str, &str)]| {
                         for (k, d) in list {
                             col.horizontal(|ui| {
                                 let (rect, _) = ui.allocate_exact_size(Vec2::new(120.0, 26.0), Sense::hover());
@@ -2602,6 +3014,17 @@ impl Ui {
                                 ui.label(RichText::new(*d).size(13.0).color(dim()));
                             });
                         }
+                    };
+                    if ui.available_width() < 590.0 {
+                        for list in keys {
+                            column(ui, list);
+                        }
+                    } else {
+                        ui.columns(2, |cols| {
+                            for (col, list) in cols.iter_mut().zip(keys) {
+                                column(col, list);
+                            }
+                        });
                     }
                 });
                 ui.add_space(8.0);
@@ -2611,6 +3034,35 @@ impl Ui {
             });
             if close || m.should_close() {
                 self.show_keys = false;
+            }
+        }
+        if let Some(input) = &mut self.time_input {
+            let mut close = !v.seekable;
+            let m = egui::Modal::new(id("go_to_time")).frame(frame).backdrop_color(black(0.45)).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 320.0));
+                ui.label(RichText::new("Go to time").font(semibold(18.0)).color(TEXT));
+                let r = ui.add(egui::TextEdit::singleline(input).hint_text("hh:mm:ss").desired_width(f32::INFINITY).font(mono(15.0)));
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                let target = parse_time(input, v.duration);
+                if !input.is_empty() && target.is_none() {
+                    ui.label(RichText::new("Enter a time within the video.").size(12.5).color(ACCENT_TEXT));
+                }
+                ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let go = ui.add_enabled_ui(target.is_some(), |ui| close_btn(ui, "Go", true)).inner;
+                    if go || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(t) = target {
+                            a.push(Action::SeekTo(t));
+                            close = true;
+                        }
+                    }
+                    close |= close_btn(ui, "Cancel", false);
+                });
+            });
+            if close || m.should_close() {
+                self.time_input = None;
             }
         }
         if self.show_url {
@@ -2675,7 +3127,9 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 fn card_head(ui: &mut egui::Ui, title: &str, sub: &str, live: bool, on: Option<bool>, salt: &str) -> bool {
     let mut toggled = false;
     ui.horizontal(|ui| {
+        let label_width = ui.available_width() - if on.is_some() { 40.0 + ui.spacing().item_spacing.x } else { 0.0 };
         ui.vertical(|ui| {
+            ui.set_max_width(label_width);
             ui.spacing_mut().item_spacing.y = 3.0;
             ui.label(RichText::new(title).font(semibold(14.0)).color(TEXT));
             if !sub.is_empty() {
@@ -2684,7 +3138,7 @@ fn card_head(ui: &mut egui::Ui, title: &str, sub: &str, live: bool, on: Option<b
                     if live {
                         ui.label(RichText::new("●").size(9.0).color(ACCENT_TEXT));
                     }
-                    ui.label(RichText::new(sub).size(12.5).color(white(0.6)));
+                    ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(white(0.6))).wrap());
                 });
             }
         });
@@ -2695,8 +3149,16 @@ fn card_head(ui: &mut egui::Ui, title: &str, sub: &str, live: bool, on: Option<b
     toggled
 }
 
+// Reserve space for the label and up to four segmented choices.
+const INLINE_ROW_WIDTH: f32 = 312.0;
+
 fn row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(10.0);
+    if ui.available_width() < INLINE_ROW_WIDTH {
+        ui.label(RichText::new(label).font(regular(13.0)).color(white(0.66)));
+        add(ui);
+        return;
+    }
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::new(92.0, 34.0), Sense::hover());
         ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, regular(13.0), white(0.66));
@@ -2716,7 +3178,7 @@ fn dropdown(ui: &mut egui::Ui, salt: &str, text: &str, add: impl FnOnce(&mut egu
         w.open.bg_stroke = Stroke::new(1.0, accent(0.6));
         ui.spacing_mut().interact_size.y = 34.0;
         ui.spacing_mut().button_padding = Vec2::new(12.0, 8.0);
-        egui::ComboBox::from_id_salt(salt).width(ui.available_width()).selected_text(RichText::new(text).color(TEXT)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt(salt).width(ui.available_width()).truncate().selected_text(RichText::new(text).color(TEXT)).show_ui(ui, |ui| {
             menu_setup(ui);
             add(ui)
         })
@@ -2730,9 +3192,9 @@ fn video_tab(ui: &mut egui::Ui, v: &View, s: &mut VideoSettings, a: &mut Vec<Act
         let (sub, live) = if v.interp_on && v.interp_active {
             (format!("{:.3} → {:.0} fps · {}", v.src_fps, v.out_fps, v.interp_engine), true)
         } else if v.interp_on && v.has_media {
-            ("Source already runs at the target rate".to_string(), false)
+            (if v.motion_reason.is_empty() { "Preparing interpolation" } else { v.motion_reason }.to_string(), false)
         } else {
-            ("RIFE (AI), or NVIDIA Optical Flow without it".to_string(), false)
+            (String::new(), false)
         };
         if card_head(ui, "Frame interpolation", &sub, live, Some(v.interp_on), "sw_interp") {
             a.push(Action::ToggleInterp);
@@ -2742,15 +3204,28 @@ fn video_tab(ui: &mut egui::Ui, v: &View, s: &mut VideoSettings, a: &mut Vec<Act
                 let text = if v.fps_auto { format!("Match display · {:.0} Hz", v.display_fps) } else { format!("{:.0} fps", s.target.fps) };
                 dropdown(ui, "target_fps", &text, |ui| fps_items(ui, v, a));
             });
+            let narrow = ui.available_width() < INLINE_ROW_WIDTH;
             row(ui, "Quality", |ui| {
-                segmented(ui, &mut s.quality, QUALITY, 28.0);
+                if narrow {
+                    let current = QUALITY.iter().find(|(q, _)| *q == s.quality).unwrap().1;
+                    dropdown(ui, "motion_quality", current, |ui| {
+                        for &(q, label) in QUALITY {
+                            if check(ui, s.quality == q, label, "", true) {
+                                s.quality = q;
+                            }
+                        }
+                    });
+                } else {
+                    segmented(ui, &mut s.quality, QUALITY, 28.0);
+                }
             });
         });
     });
     card(ui, |ui| {
         let (sub, live) = match v.enhanced {
-            Some((w, h)) => (format!("Sharpened, debanded, scaled to {w}×{h}"), true),
-            None => ("Sharpening, debanding and high-quality GPU scaling".to_string(), false),
+            _ if v.compare => ("Original picture".to_string(), false),
+            Some((w, h)) => (format!("Scaled to {w}×{h}"), true),
+            None => (String::new(), false),
         };
         if card_head(ui, "Enhancement", &sub, live, Some(v.enhance_on), "sw_enh") {
             a.push(Action::ToggleEnhance);
@@ -2784,38 +3259,34 @@ fn video_tab(ui: &mut egui::Ui, v: &View, s: &mut VideoSettings, a: &mut Vec<Act
             row(ui, "Debanding", |ui| {
                 segmented(ui, &mut s.deband, DEBAND, 28.0);
             });
-            ui.label(
-                RichText::new("Sharpen brings out fine detail and shows most on soft or upscaled video. Press B to compare with the original.")
-                    .size(12.0)
-                    .color(faint()),
-            );
         });
+        row(ui, "Deinterlace", |ui| {
+            segmented(ui, &mut s.deinterlace, &[(None, "Auto"), (Some(true), "On"), (Some(false), "Off")], 28.0);
+        });
+        if v.has_media && (v.enhance_on || !s.color_neutral()) && ui.selectable_label(v.compare, "Compare with original  ·  B").clicked() {
+            a.push(Action::ToggleCompare);
+        }
+    });
+    card(ui, |ui| {
+        if card_head(ui, "Ambient light", "", false, Some(v.ambient), "sw_ambient") {
+            a.push(Action::ToggleAmbient);
+        }
     });
     card(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Picture").font(semibold(14.0)).color(TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let neutral = s.color_neutral();
+                let neutral = s.picture_name() == NATURAL.name;
                 let b = Button::new(RichText::new("Reset").size(12.5).color(if neutral { faint() } else { ACCENT_TEXT })).frame(false);
                 if ui.add_enabled(!neutral, b).clicked() {
-                    s.reset_color();
+                    s.set_picture(NATURAL);
                 }
             });
         });
         ui.add_space(4.0);
         row(ui, "Preset", |ui| {
-            let cur = picture_preset(s);
-            let mut pick = None;
-            dropdown(ui, "picture_preset", cur, |ui| {
-                for &(name, c, sh) in PICTURE_PRESETS {
-                    if check(ui, cur == name, name, "", true) {
-                        pick = Some((c, sh));
-                    }
-                }
-            });
-            if let Some((c, sh)) = pick {
-                *s = with_picture_preset(s, c, sh);
-            }
+            let cur = s.picture_name();
+            dropdown(ui, "picture_preset", cur, |ui| picture_presets(ui, cur, a));
         });
         slider(ui, "Brightness", &mut s.brightness, -0.5..=0.5, 0.0, &|x| format!("{:+.0}", x * 100.0));
         slider(ui, "Contrast", &mut s.contrast, 0.5..=1.5, 1.0, &|x| format!("{:.0}%", x * 100.0));
@@ -2829,69 +3300,114 @@ fn video_tab(ui: &mut egui::Ui, v: &View, s: &mut VideoSettings, a: &mut Vec<Act
             let mut d = VideoSettings::new(s.target.clone());
             d.quality = FrucQuality::Auto;
             *s = d;
+            if v.ambient {
+                a.push(Action::ToggleAmbient);
+            }
         }
     });
-    ui.label(RichText::new("Changes apply live. Double-click a slider to reset it.").size(12.0).color(faint()));
     ui.add_space(4.0);
+}
+
+fn language_row(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>, subtitles: bool) {
+    let current = if subtitles { v.languages.subtitles } else { v.languages.audio };
+    let modes: &[&str] = if subtitles { &["Automatic", "Off", "Forced only"] } else { &["Automatic"] };
+    row(ui, "Language", |ui| {
+        dropdown(ui, if subtitles { "sub_language" } else { "audio_language" }, current, |ui| {
+            for &name in modes.iter().chain(crate::subs::LANGUAGES) {
+                if check(ui, current == name, name, "", true) {
+                    let mut languages = v.languages;
+                    if subtitles {
+                        languages.subtitles = name;
+                    } else {
+                        languages.audio = name;
+                    }
+                    a.push(Action::Languages(languages));
+                }
+            }
+        });
+    });
 }
 
 fn audio_tab(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     // live spectrum
     card(ui, |ui| {
-        let live = v.has_media && !v.paused;
-        card_head(ui, "Spectrum", if live { "What you hear, after the effects" } else { "Plays with the audio" }, live, None, "");
+        let live = v.has_audio && !v.paused;
+        let status = if v.has_media && v.audio_tracks.is_empty() { "No audio track" } else { "" };
+        card_head(ui, "Spectrum", status, live, None, "");
         ui.add_space(8.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::hover());
         spectrum_curve(ui.painter(), rect, &v.spectrum);
     });
     card(ui, |ui| {
-        if card_head(ui, "Sound", if v.muted { "Muted" } else { "Output to the default device" }, false, Some(!v.muted), "sw_mute") {
+        if card_head(ui, "Sound", if v.muted { "Muted" } else { "" }, false, Some(!v.muted), "sw_mute") {
             a.push(Action::ToggleMute);
         }
+        row(ui, "Output", |ui| {
+            let name = if v.output.1.is_empty() { "Select device" } else { &v.output.1 };
+            dropdown(ui, "dd_audio_output", name, |ui| output_items(ui, v, a));
+        });
+        if v.output.1.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label("No audio output");
+                if ui.button("Retry").clicked() {
+                    a.push(Action::SelectOutput(String::new()));
+                }
+            });
+        }
+        row(ui, "Audio delay", |ui| {
+            ui.horizontal(|ui| {
+                let mut ms = v.audio_delay_ms;
+                if ui.add(egui::DragValue::new(&mut ms).speed(5).range(-2000..=2000).suffix(" ms")).changed() {
+                    a.push(Action::AudioDelay(ms));
+                }
+                if ui.add_enabled(ms != 0, Button::new("Reset").frame(false)).clicked() {
+                    a.push(Action::AudioDelay(0));
+                }
+            });
+        });
         ui.add_space(4.0);
         let mut vol = v.volume;
         slider(ui, "Volume", &mut vol, 0.0..=2.0, 1.0, &|x| format!("{:.0}%", x * 100.0));
         if (vol - v.volume).abs() > 1e-4 {
             a.push(Action::SetVolume(vol));
         }
-        let mut sp = v.speed as f32;
-        slider(ui, "Speed", &mut sp, 0.25..=3.0, 1.0, &|x| fmt_speed(x as f64));
-        if (sp as f64 - v.speed).abs() > 0.02 {
-            a.push(Action::SetSpeed((sp as f64 * 20.0).round() / 20.0));
-        }
+        language_row(ui, v, a, false);
         if v.audio_tracks.len() > 1 {
             row(ui, "Track", |ui| {
                 let cur = v.audio_tracks.iter().find(|t| Some(t.0) == v.audio_track).map(|t| t.1.as_str()).unwrap_or("—");
-                dropdown(ui, "dd_atrack", cur, |ui| {
-                    for (i, label) in &v.audio_tracks {
-                        if check(ui, v.audio_track == Some(*i), label, "", true) {
-                            a.push(Action::SetAudioTrack(*i));
-                        }
-                    }
-                });
+                dropdown(ui, "dd_atrack", cur, |ui| audio_tracks(ui, v, a));
             });
         }
     });
     let mut d = v.dsp.clone();
     card(ui, |ui| {
-        let preset = dsp::preset_name(&d.eq);
-        let flat = preset == "Flat";
-        if card_head(ui, "Equalizer", preset, !flat, None, "") {}
-        row(ui, "Preset", |ui| {
-            dropdown(ui, "dd_eq", preset, |ui| {
-                for (name, gains) in dsp::PRESETS {
-                    if check(ui, preset == *name, name, "", true) {
-                        d.eq = *gains;
+        row(ui, "Profile", |ui| {
+            dropdown(ui, "dd_audio_profile", d.profile(), |ui| audio_profiles(ui, &d, a));
+        });
+        if !d.is_neutral() {
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Bypass audio effects").size(13.0).color(white(0.66)));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if switch(ui, v.dsp_bypass, "sw_dsp_bypass").clicked() {
+                        a.push(Action::ToggleDspBypass);
                     }
-                }
+                });
             });
+        }
+    });
+    card(ui, |ui| {
+        let preset = dsp::preset_name(&d.eq);
+        card_head(ui, "Equalizer", "", false, None, "");
+        row(ui, "Preset", |ui| {
+            dropdown(ui, "dd_eq", preset, |ui| eq_presets(ui, &d, a));
         });
         ui.add_space(12.0);
         eq_sliders(ui, &mut d.eq);
         slider(ui, "Bass boost", &mut d.bass, 0.0..=12.0, 0.0, &|x| if x < 0.05 { "Off".into() } else { format!("+{x:.1} dB") });
     });
     card(ui, |ui| {
-        card_head(ui, "Effects", "Applied instantly", false, None, "");
+        card_head(ui, "Effects", "", false, None, "");
         slider(ui, "Dialogue", &mut d.dialogue, 0.0..=1.0, 0.0, &|x| if x < 0.01 { "Off".into() } else { format!("{:.0}%", x * 100.0) });
         slider(ui, "3D surround", &mut d.surround, 0.0..=1.0, 0.0, &|x| if x < 0.01 { "Off".into() } else { format!("{:.0}%", x * 100.0) });
         ui.add_space(10.0);
@@ -2903,7 +3419,6 @@ fn audio_tab(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
                 }
             });
         });
-        ui.label(RichText::new("Softens explosions, lifts whispers.").size(12.0).color(faint()));
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Volume leveler").size(13.0).color(white(0.66)));
@@ -2913,7 +3428,6 @@ fn audio_tab(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
                 }
             });
         });
-        ui.label(RichText::new("Keeps loudness even between scenes and files.").size(12.0).color(faint()));
         if !d.is_neutral() {
             ui.add_space(12.0);
             if ui.button(RichText::new("Reset all audio effects").size(13.0)).clicked() {
@@ -2968,74 +3482,68 @@ fn eq_sliders(ui: &mut egui::Ui, eq: &mut [f32; 10]) {
 
 fn subs_tab(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
     card(ui, |ui| {
-        card_head(ui, "Track", if v.sub_tracks.is_empty() { "No subtitles in this file" } else { "" }, false, None, "");
-        row(ui, "Subtitles", |ui| {
-            let cur = if v.sub == SubSel::Off { "Off" } else { v.sub_tracks.iter().find(|t| t.0 == v.sub).map(|t| t.1.as_str()).unwrap_or("—") };
-            dropdown(ui, "dd_sub", cur, |ui| sub_items(ui, v, a));
-        });
+        card_head(ui, "Track", if v.has_media && v.sub_tracks.is_empty() { "No subtitles in this file" } else { "" }, false, None, "");
+        language_row(ui, v, a, true);
+        if !v.has_media {
+            return;
+        }
+        if !v.sub_tracks.is_empty() {
+            row(ui, "Subtitles", |ui| {
+                let cur = if v.sub == SubSel::Off { "Off" } else { v.sub_tracks.iter().find(|t| t.0 == v.sub).map(|t| t.1.as_str()).unwrap_or("—") };
+                dropdown(ui, "dd_sub", cur, |ui| subtitle_tracks(ui, v, a));
+            });
+        }
         ui.add_space(8.0);
         if action_button(ui, ic::OPEN, "Load subtitle file…", false).clicked() {
             a.push(Action::LoadSubFile);
         }
     });
-    card(ui, |ui| {
-        card_head(ui, "Auto-sync", "Lines subtitles up with the speech", false, None, "");
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Listens to the dialogue (centre channel on 5.1/7.1) and moves each part of the subtitles onto it. Adverts and credit lines are left out of the match.")
-                .size(12.5)
-                .color(white(0.6)),
-        );
-        ui.add_space(10.0);
-        match v.sync_progress {
-            Some(pr) => {
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(3), white(0.1));
-                ui.painter().add(h_gradient(rect.with_max_x(rect.left() + rect.width() * pr.max(0.02)), CornerRadius::same(3), ACCENT, ACCENT_2));
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Listening… {:.0}%", pr * 100.0)).size(12.5).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Cancel").clicked() {
-                            a.push(Action::CancelSync);
-                        }
-                    });
-                });
-                ui.ctx().request_repaint();
+    if v.has_media && (v.sub != SubSel::Off || v.sync_progress.is_some() || v.synced.is_some()) {
+        card(ui, |ui| {
+            card_head(ui, "Timing", "", false, None, "");
+            let mut d = v.sub_delay as f32;
+            slider(ui, "Delay", &mut d, -10.0..=10.0, 0.0, &|x| format!("{x:+.1} s"));
+            if (d as f64 - v.sub_delay).abs() > 0.04 {
+                a.push(Action::SubDelay((d as f64 * 10.0).round() / 10.0));
             }
-            None => {
-                ui.add_enabled_ui(v.sub_can_sync, |ui| {
-                    if action_button(ui, ic::REFRESH, "Sync to audio", true).clicked() {
+            if v.sync_progress.is_some() || v.sub_can_sync {
+                ui.add_space(8.0);
+            }
+            match v.sync_progress {
+                Some(pr) => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                    ui.painter().rect_filled(rect, CornerRadius::same(3), white(0.1));
+                    ui.painter().add(h_gradient(rect.with_max_x(rect.left() + rect.width() * pr.max(0.02)), CornerRadius::same(3), ACCENT, ACCENT_2));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Listening… {:.0}%", pr * 100.0)).size(12.5).color(TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                a.push(Action::CancelSync);
+                            }
+                        });
+                    });
+                    ui.ctx().request_repaint();
+                }
+                None => {
+                    if v.sub_can_sync && action_button(ui, ic::REFRESH, "Sync to audio", true).clicked() {
                         a.push(Action::SyncSubs);
                     }
-                });
-                if !v.sub_can_sync {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Needs a subtitle file (.srt, .ass, .vtt).").size(12.0).color(faint()));
                 }
             }
-        }
-        if let Some(res) = &v.synced {
-            ui.add_space(8.0);
-            ui.label(RichText::new(format!("✓ {res}")).size(12.5).color(GOOD));
-            ui.add_space(4.0);
-            if ui.button("Undo sync").clicked() {
-                a.push(Action::UndoSync);
+            if let Some(res) = &v.synced {
+                ui.add_space(8.0);
+                ui.label(RichText::new(format!("✓ {res}")).size(12.5).color(GOOD));
+                ui.add_space(4.0);
+                if ui.button("Undo sync").clicked() {
+                    a.push(Action::UndoSync);
+                }
             }
-        }
-    });
-    card(ui, |ui| {
-        card_head(ui, "Look and timing", "", false, None, "");
-        let mut d = v.sub_delay as f32;
-        slider(ui, "Delay", &mut d, -10.0..=10.0, 0.0, &|x| format!("{x:+.1} s"));
-        if (d as f64 - v.sub_delay).abs() > 0.04 {
-            a.push(Action::SubDelay((d as f64 * 10.0).round() / 10.0));
-        }
-        ui.add_space(10.0);
-    });
+        });
+    }
     card(ui, |ui| {
         let mut st = v.sub_style.clone();
-        card_head(ui, "Style", "For text subtitles; size and position also move picture subtitles", false, None, "");
+        card_head(ui, "Style", "", false, None, "");
         // live preview
         ui.add_space(10.0);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 86.0), Sense::hover());
@@ -3043,7 +3551,7 @@ fn subs_tab(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
         p.add(gradient(rect, Color32::from_rgb(58, 70, 92), Color32::from_rgb(24, 22, 30)));
         p.rect_stroke(rect, CornerRadius::same(10), Stroke::new(1.0, white(0.08)), StrokeKind::Inside);
         let size = (18.0 * st.size).clamp(10.0, 40.0);
-        draw_sub_text(&p.with_clip_rect(rect), "Contoh subtitle\nSubtitle example", &st, size, rect.center().x, rect.bottom() - 8.0 - 40.0 * (st.pos - 0.05).max(0.0), rect.width() - 20.0);
+        draw_sub_text(&p.with_clip_rect(rect), "Contoh subtitle\nSubtitle example", &st, size, rect.center().x, rect.bottom() - 8.0 - 40.0 * (st.pos - 0.05).max(0.0), rect.width() - 20.0, false);
         row(ui, "Font", |ui| {
             let cur = SUB_FONTS.iter().find(|f| f.0 == st.font).map(|f| f.1).unwrap_or("Outfit");
             dropdown(ui, "dd_subfont", cur, |ui| {
@@ -3091,17 +3599,16 @@ fn subs_tab(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
                 }
             });
         });
-        ui.label(RichText::new("Lines with links, \"subtitles by…\" and similar are not shown.").size(12.0).color(faint()));
     });
 }
 
-/// Subtitle text centred on `cx`, its last line ending at `bottom`.
-fn draw_sub_text(p: &Painter, text: &str, st: &SubStyle, size: f32, cx: f32, bottom: f32, wrap: f32) {
+/// Subtitle text centred horizontally and anchored to the top or bottom margin.
+fn draw_sub_text(p: &Painter, text: &str, st: &SubStyle, size: f32, cx: f32, y: f32, wrap: f32, top: bool) {
     let color = SUB_COLORS.get(st.color as usize).map(|c| c.1).unwrap_or(Color32::WHITE);
     let mut job = LayoutJob::simple(text.to_string(), sub_font(&st.font, size), color, wrap);
     job.halign = Align::Center;
     let g = p.layout_job(job);
-    let pos = Pos2::new(cx, bottom - g.size().y);
+    let pos = Pos2::new(cx, if top { y } else { y - g.size().y });
     if st.boxed {
         // one box per line, hugging the text
         for row in &g.rows {
@@ -3252,7 +3759,7 @@ fn stats_card(ctx: &egui::Context, v: &View, screen: Rect, chrome: f32) {
                 let n = 60usize;
                 let bw = rect.width() / n as f32;
                 // the interval frames should arrive at: the shown rate, not the display's
-                let shown = if v.interp_active { v.out_fps } else { v.src_fps };
+                let shown = v.out_fps;
                 let budget = if shown > 1.0 { (1000.0 / shown.min(v.display_fps.max(1.0) as _)) as f32 } else { v.frame_budget_ms.max(1.0) };
                 let ft = &v.frame_times;
                 let start = ft.len().saturating_sub(n);
@@ -3300,6 +3807,137 @@ fn resize_edges(ctx: &egui::Context, screen: Rect, a: &mut Vec<Action>) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn time_entry_accepts_seconds_and_clock_times_in_range() {
+        assert_eq!(parse_time("90", 100.0), Some(90.0));
+        assert_eq!(parse_time("1:30.25", 100.0), Some(90.25));
+        assert_eq!(parse_time("1:02:03", 4000.0), Some(3723.0));
+        for text in ["", "-1", "1:60", "1:60:00", "1:2:3:4", "NaN", "2:00", "01::00"] {
+            assert_eq!(parse_time(text, 120.0), None);
+        }
+    }
+
+    #[test]
+    fn presets_apply_on_click_even_when_already_selected() {
+        fn choose(menu: bool, target: &str, items: impl Fn(&mut egui::Ui, &mut Vec<Action>)) -> Vec<Action> {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx);
+            install_style(&ctx);
+            let run = |events, label: &str| {
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0));
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        if menu {
+                            ui.menu_button("Presets", |ui| {
+                                menu_setup(ui);
+                                items(ui, &mut actions);
+                            });
+                        } else {
+                            dropdown(ui, "preset", "Presets", |ui| items(ui, &mut actions));
+                        }
+                    });
+                });
+                out.textures_delta.clear();
+                let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                });
+                (actions, pos)
+            };
+            let click = |label: &str| {
+                let pos = run(vec![], label).1.unwrap_or_else(|| panic!("Missing preset control: {label}"));
+                let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                run(vec![egui::Event::PointerMoved(pos), button(true)], "");
+                run(vec![button(false)], "").0
+            };
+            click("Presets");
+            click(target)
+        }
+
+        let (profile_name, profile) = &dsp::PROFILES[1];
+        let (eq_name, gains) = &dsp::PRESETS[1];
+        let custom = DspParams { eq: *gains, bass: 4.0, night: true, ..Default::default() };
+        for menu in [false, true] {
+            let picture = choose(menu, "Vivid", |ui, a| picture_presets(ui, "Vivid", a));
+            assert!(matches!(picture.as_slice(), [Action::PicturePreset(p)] if p.name == "Vivid"));
+            let audio = choose(menu, profile_name, |ui, a| audio_profiles(ui, profile, a));
+            assert!(matches!(audio.as_slice(), [Action::Dsp(p)] if p == profile));
+            let eq = choose(menu, eq_name, |ui, a| eq_presets(ui, &custom, a));
+            assert!(matches!(eq.as_slice(), [Action::Dsp(p)] if p == &custom));
+        }
+        let reset = choose(false, "Original", |ui, a| audio_profiles(ui, &custom, a));
+        assert!(matches!(reset.as_slice(), [Action::Dsp(p)] if p.is_neutral()));
+    }
+
+    #[test]
+    fn playlist_reveals_current_and_probes_visible_rows() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut list = crate::playlist::Playlist::new((0..100).map(|i| format!("Episode {i}.mp4")).collect());
+        list.index = 50;
+        let durations = HashMap::from([(list.files[49].clone(), 0.0), (list.files[51].clone(), 82.0)]);
+        let run = |events, reveal| {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(280.0, 240.0));
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| playlist_items(ui, &list, &durations, 3723.0, reveal, &mut actions));
+            });
+            out.textures_delta.clear();
+            if reveal {
+                for label in ["Episode 50.mp4", "1:02:03", "1:22", "—"] {
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == label)), "{label}");
+                }
+            }
+            actions
+        };
+        let probes = run(vec![], true);
+        assert!(probes.iter().any(|a| matches!(a, Action::ProbeDuration(p) if p == &list.files[52])));
+        assert!(probes.iter().all(|a| matches!(a, Action::ProbeDuration(p) if p != &list.files[50] && !durations.contains_key(p) && p != &list.files[0])));
+        let click = |target| {
+            let pos = ctx.read_response(id(target)).unwrap().rect.center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(vec![egui::Event::PointerMoved(pos), button(true)], false);
+            let mut actions = run(vec![button(false)], false);
+            actions.retain(|a| !matches!(a, Action::ProbeDuration(_)));
+            actions
+        };
+        assert!(matches!(click("playlist_open_51").as_slice(), [Action::OpenItem(51)]));
+        assert!(matches!(click("playlist_remove_51").as_slice(), [Action::RemoveItem(51)]));
+    }
+
+    #[test]
+    fn empty_home_opens_files_and_removal_does_not_start_playback() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let thumbs = HashMap::new();
+        let click = |library: &[LibItem], target: &str| {
+            let run = |events| {
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 700.0));
+                let mut actions = Vec::new();
+                let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| Ui::home_body(ui, library, &thumbs, &mut actions));
+                });
+                out.textures_delta.clear();
+                actions
+            };
+            run(vec![]);
+            let pos = ctx.read_response(id(target)).unwrap().rect.center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            run(vec![egui::Event::PointerMoved(pos), button(true)]);
+            run(vec![button(false)])
+        };
+        let mut items = vec![];
+        assert!(matches!(click(&items, "empty_open").as_slice(), [Action::OpenDialog]));
+        items.push(LibItem { path: "episode.mp4".into(), opened: 1, resume: 40.0, duration: Some(80.0), format: None });
+        assert!(matches!(click(&items, "recent_remove_0").as_slice(), [Action::RemoveRecent(path)] if path == "episode.mp4"));
+        items.clear();
+        assert!(matches!(click(&items, "empty_open").as_slice(), [Action::OpenDialog]));
+    }
+
     /// Drive the EQ sliders headlessly: press near the top of the 62 Hz rail
     /// and drag; the band must follow.
     #[test]
@@ -3309,9 +3947,10 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
         let run = |events: Vec<egui::Event>, eq: &mut [f32; 10]| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| eq_sliders(ui, eq));
             });
+            out.textures_delta.clear();
         };
         run(vec![], &mut eq);
         // panel margin 8, 10 columns over the available width
@@ -3337,11 +3976,12 @@ mod tests {
         let mut steps = vec![];
         let mut run = |events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 if let Some(s) = wheel_volume_step(ui.ctx()) {
                     steps.push(s);
                 }
             });
+            out.textures_delta.clear();
         };
         run(vec![egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,

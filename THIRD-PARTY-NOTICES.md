@@ -18,6 +18,10 @@ FFmpeg 9.x LGPL build by swapping the DLLs next to `motio.exe`.
 The Rust crates Motio is built from are listed in `Cargo.lock`; each is under its own license
 (mostly MIT or Apache-2.0).
 
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+The [TMDB logo](https://files.readme.io/29c6fee-blue_short.svg) in About Motio is from
+the [TMDB developer site](https://developer.themoviedb.org/docs/faq).
+
 The demo video and screenshots in this repository show *Big Buck Bunny* (© Blender Foundation,
 [peach.blender.org](https://peach.blender.org)), licensed under
 [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/).

@@ -7,6 +7,7 @@ use ffmpeg_next as ff;
 
 /// A copy of a presented frame (NV12, tightly packed).
 pub struct Still {
+    pub geometry: crate::geometry::Geometry,
     pub width: u32,
     pub height: u32,
     pub y: Vec<u8>,
@@ -15,22 +16,31 @@ pub struct Still {
     pub bt709: bool,
 }
 
+impl Still {
+    pub fn size(&self) -> (u32, u32) {
+        crate::render::fit(self.geometry.orient((self.width, self.height)), self.geometry.size())
+    }
+}
+
 pub fn folder() -> PathBuf {
     let base = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     base.join("Pictures").join("Motio")
 }
 
 fn to_rgb(s: &Still) -> Vec<u8> {
-    let (w, h) = (s.width as usize, s.height as usize);
-    let cw = w.div_ceil(2);
+    let (w, h) = s.size();
+    let sample = s.geometry.sampler((s.width, s.height), (w, h));
+    let (w, h) = (w as usize, h as usize);
+    let cw = s.width.div_ceil(2) as usize;
     let (kr, kb) = if s.bt709 { (0.2126f32, 0.0722f32) } else { (0.299, 0.114) };
     let kg = 1.0 - kr - kb;
     let (y_off, y_scale, c_scale) = if s.full_range { (0.0, 1.0 / 255.0, 1.0 / 255.0) } else { (16.0, 1.0 / 219.0, 1.0 / 224.0) };
     let mut out = vec![0u8; w * h * 3];
     for row in 0..h {
         for col in 0..w {
-            let yv = (s.y[row * w + col] as f32 - y_off) * y_scale;
-            let ci = (row / 2) * cw * 2 + (col / 2) * 2;
+            let (x, y) = sample(col as u32, row as u32);
+            let yv = (s.y[y * s.width as usize + x] as f32 - y_off) * y_scale;
+            let ci = (y / 2) * cw * 2 + (x / 2) * 2;
             let cb = (s.uv[ci] as f32 - 128.0) * c_scale;
             let cr = (s.uv[ci + 1] as f32 - 128.0) * c_scale;
             let r = yv + 2.0 * (1.0 - kr) * cr;
@@ -46,7 +56,7 @@ fn to_rgb(s: &Still) -> Vec<u8> {
 }
 
 pub fn save_png(s: &Still, path: &Path) -> Result<()> {
-    let (w, h) = (s.width, s.height);
+    let (w, h) = s.size();
     let rgb = to_rgb(s);
     let codec = ff::encoder::find(ff::codec::Id::PNG).ok_or_else(|| anyhow!("no PNG encoder"))?;
     let mut enc = ff::codec::context::Context::new_with_codec(codec).encoder().video()?;

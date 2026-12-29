@@ -2,12 +2,15 @@
 //! background worker that decodes one thumbnail frame per recent file (for the
 //! home screen) with the bundled FFmpeg, in software, off the render thread.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
+use std::sync::{Arc, Weak};
 use std::thread;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use ffmpeg_next as ff;
 use ff::ffi;
+use crate::geometry::Geometry;
 
 /// "HEVC", "H.264", "E-AC-3" … from an FFmpeg codec id.
 pub fn codec_name(id: ffi::AVCodecID) -> String {
@@ -136,16 +139,19 @@ impl Probe {
 
 pub const THUMB_W: u32 = 480;
 
-/// Open `path`, read its facts and decode one frame near `at` seconds
-/// (or 15% in, past most intros, when `at` is 0).
+/// Open `path`, read its facts and decode a frame near `at` seconds.
+/// Without a resume time, skip fades and title cards when possible.
 pub fn probe(path: &str, at: f64) -> Option<Probe> {
-    let mut input = ff::format::input(&path).ok()?;
-    let (idx, par, width, height, codec, hdr) = {
+    probe_frame(ff::format::input(&path).ok()?, at, THUMB_W)
+}
+
+pub(crate) fn probe_frame(mut input: ff::format::context::Input, at: f64, edge: u32) -> Option<Probe> {
+    let (idx, par, width, height, codec, hdr, geometry) = {
         let st = input.streams().best(ff::media::Type::Video)?;
         let p = st.parameters();
         let raw = unsafe { p.as_ptr() };
         let (w, h) = unsafe { ((*raw).width as u32, (*raw).height as u32) };
-        (st.index(), p, w, h, video_codec(raw), hdr_kind(raw))
+        (st.index(), p, w, h, video_codec(raw), hdr_kind(raw), Geometry::from_stream(&st))
     };
     let duration = if input.duration() > 0 { input.duration() as f64 / ffi::AV_TIME_BASE as f64 } else { 0.0 };
     let mut out = Probe { duration, width, height, codec, hdr, thumb: None };
@@ -155,74 +161,106 @@ pub fn probe(path: &str, at: f64) -> Option<Probe> {
 
     let mut dec = ff::codec::context::Context::from_parameters(par).ok()?;
     unsafe {
-        (*dec.as_mut_ptr()).thread_count = 0;
+        // Avoid buffering a frame per CPU core to extract a single still.
+        (*dec.as_mut_ptr()).thread_count = 2;
     }
     let mut dec = dec.decoder().video().ok()?;
-    let target = if at > 1.0 { at } else { duration * 0.15 };
-    if target > 0.5 {
-        let ts = (target * ffi::AV_TIME_BASE as f64) as i64;
-        let _ = input.seek(ts, ..ts);
+    let first = if at > 1.0 { at } else { duration * 0.15 };
+    let attempts = if at <= 1.0 && duration > 5.0 { 3 } else { 1 };
+    let mut best = -1.0;
+    for (i, target) in [first, duration * 0.33, duration * 0.54].into_iter().take(attempts).enumerate() {
+        if target > 0.5 {
+            let ts = (target * ffi::AV_TIME_BASE as f64) as i64;
+            if input.seek(ts, ..ts).is_err() && i > 0 { break; }
+            dec.flush();
+        }
+        let Some(frame) = first_frame(&mut input, &mut dec, idx) else { continue };
+        let Some(still) = to_rgba(&frame, edge, hdr == Some("HDR10"), geometry) else { continue };
+        let score = if attempts > 1 { frame_score(&still.2) } else { 0.0 };
+        if score > best {
+            out.thumb = Some(still);
+            best = score;
+        }
+        // A well-exposed, detailed first frame costs only one seek.
+        if best >= 42.0 { break; }
     }
-    let mut frame = ff::frame::Video::empty();
-    let mut got = false;
-    let mut n = 0;
-    loop {
-        let mut pkt = ff::Packet::empty();
-        match pkt.read(&mut input) {
-            Ok(()) => {}
-            Err(ff::Error::Eof) => {
-                let _ = dec.send_eof();
-                got = dec.receive_frame(&mut frame).is_ok();
-                break;
-            }
-            Err(_) => {
-                n += 1;
-                if n > 2000 {
-                    break;
-                }
-                continue;
-            }
-        }
-        if pkt.stream() != idx {
-            continue;
-        }
-        n += 1;
-        if dec.send_packet(&pkt).is_ok() && dec.receive_frame(&mut frame).is_ok() {
-            got = true;
-            break;
-        }
-        if n > 600 {
-            break;
-        }
-    }
-    if !got {
-        return Some(out);
-    }
-
-    out.thumb = to_rgba(&frame, THUMB_W, hdr == Some("HDR10"));
     Some(out)
 }
 
-/// Scale a decoded frame to RGBA, `tw` wide (aspect kept, even height).
-fn to_rgba(frame: &ff::frame::Video, tw: u32, pq: bool) -> Option<(usize, usize, Vec<u8>)> {
+fn first_frame(input: &mut ff::format::context::Input, dec: &mut ff::decoder::Video, idx: usize) -> Option<ff::frame::Video> {
+    let mut frame = ff::frame::Video::empty();
+    for _ in 0..2000 {
+        let mut pkt = ff::Packet::empty();
+        match pkt.read(input) {
+            Ok(()) if pkt.stream() == idx => {
+                if dec.send_packet(&pkt).is_ok() && dec.receive_frame(&mut frame).is_ok() {
+                    return Some(frame);
+                }
+            }
+            Err(ff::Error::Eof) => {
+                let _ = dec.send_eof();
+                return dec.receive_frame(&mut frame).ok().map(|_| frame);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+// Reward luma contrast and local detail, discounting black or blown-out
+// areas. Sampling a few thousand pixels also bounds work on wide backdrops.
+fn frame_score(rgba: &[u8]) -> f32 {
+    let mut sum = 0.0;
+    let mut squares = 0.0;
+    let mut usable = 0.0;
+    let mut edges = 0.0;
+    let mut n = 0.0;
+    let luma = |p: &[u8]| (p[0] as f32 + 2.0 * p[1] as f32 + p[2] as f32) * 0.25;
+    for p in rgba.chunks_exact(8).step_by((rgba.len() / 32768).max(1)) {
+        let y = luma(p);
+        sum += y;
+        squares += y * y;
+        edges += (y - luma(&p[4..])).abs();
+        if (16.0..240.0).contains(&y) { usable += 1.0; }
+        n += 1.0;
+    }
+    if n == 0.0 { return 0.0; }
+    let variance = squares / n - (sum / n).powi(2);
+    (variance.max(0.0).sqrt() + edges / n) * (usable / n)
+}
+
+/// Scale to square pixels, keeping the long edge bounded for portrait sources.
+pub(crate) fn to_rgba(frame: &ff::frame::Video, edge: u32, pq: bool, geometry: Geometry) -> Option<(usize, usize, Vec<u8>)> {
     let (w, h) = (frame.width(), frame.height());
     if w == 0 || h == 0 {
         return None;
     }
-    let th = ((tw as f64 * h as f64 / w as f64 / 2.0).round() as u32 * 2).max(2);
+    let (tw, th) = geometry.output_size((edge, edge));
     let mut sws = ff::software::scaling::Context::get(frame.format(), w, h, ff::format::Pixel::RGBA, tw, th, ff::software::scaling::Flags::BICUBIC).ok()?;
     let mut rgba = ff::frame::Video::empty();
     sws.run(frame, &mut rgba).ok()?;
     let stride = rgba.stride(0);
     let data = rgba.data(0);
     let mut px = Vec::with_capacity((tw * th * 4) as usize);
-    for y in 0..th as usize {
-        px.extend_from_slice(&data[y * stride..y * stride + tw as usize * 4]);
+    let (ow, oh) = geometry.orient((tw, th));
+    if geometry.turns == 0 {
+        for y in 0..th as usize {
+            px.extend_from_slice(&data[y * stride..y * stride + tw as usize * 4]);
+        }
+    } else {
+        let sample = geometry.sampler((tw, th), (ow, oh));
+        for y in 0..oh {
+            for x in 0..ow {
+                let (sx, sy) = sample(x, y);
+                let i = sy * stride + sx * 4;
+                px.extend_from_slice(&data[i..i + 4]);
+            }
+        }
     }
     if pq {
         tone_map_pq(&mut px);
     }
-    Some((tw as usize, th as usize, px))
+    Some((ow as usize, oh as usize, px))
 }
 
 /// Crude PQ → SDR for thumbnails (the player itself tone-maps with libplacebo):
@@ -247,29 +285,125 @@ fn tone_map_pq(px: &mut [u8]) {
     }
 }
 
-/// Background prober: send (path, seconds), receive (path, result).
+/// Files discovered while browsing can include images and media playlists.
+/// Do not follow network links while loading their metadata or thumbnails.
+pub(crate) fn local_input(path: &str) -> Option<ff::format::context::Input> {
+    if path.contains("://") || path.contains('\0') {
+        return None;
+    }
+    let mut opts = ff::Dictionary::new();
+    opts.set("protocol_whitelist", "file");
+    opts.set("analyzeduration", "500000");
+    opts.set("probesize", "262144");
+    ff::format::input_with_dictionary(path, opts).ok()
+}
+
+fn playlist_duration(path: &str) -> f64 {
+    let Some(input) = local_input(path) else { return 0.0 };
+    input.duration().max(0) as f64 / ffi::AV_TIME_BASE as f64
+}
+
+enum ProbeJob {
+    Thumbnail(String, f64),
+    Duration(String, Weak<Vec<String>>),
+}
+
+/// One background worker for Home thumbnails and visible playlist rows.
 pub struct Prober {
-    tx: Sender<(String, f64)>,
+    tx: Sender<ProbeJob>,
     pub rx: Receiver<(String, Option<Probe>)>,
+    duration_rx: Receiver<(Weak<Vec<String>>, String, f64)>,
+    playlist: Weak<Vec<String>>,
+    pub durations: Arc<HashMap<String, f64>>,
 }
 
 impl Prober {
     pub fn new() -> Self {
-        let (tx, jobs) = unbounded::<(String, f64)>();
+        let (tx, jobs) = unbounded();
         let (done, rx) = unbounded();
+        let (timings, duration_rx) = unbounded();
         let _ = thread::Builder::new().name("motio-probe".into()).spawn(move || {
-            while let Ok((path, at)) = jobs.recv() {
-                let r = probe(&path, at);
-                if done.send((path, r)).is_err() {
-                    break;
+            while let Ok(job) = jobs.recv() {
+                match job {
+                    ProbeJob::Thumbnail(path, at) => {
+                        let r = probe(&path, at);
+                        if done.send((path, r)).is_err() {
+                            break;
+                        }
+                    }
+                    ProbeJob::Duration(path, list) => {
+                        if list.strong_count() == 0 {
+                            continue;
+                        }
+                        let seconds = playlist_duration(&path);
+                        if timings.send((list, path, seconds)).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         });
-        Self { tx, rx }
+        Self { tx, rx, duration_rx, playlist: Weak::new(), durations: Arc::default() }
     }
 
     pub fn request(&self, path: &str, at: f64) {
-        let _ = self.tx.send((path.to_string(), at));
+        let _ = self.tx.send(ProbeJob::Thumbnail(path.to_string(), at));
+    }
+
+    pub fn update_durations(&mut self, files: &Arc<Vec<String>>) {
+        let current = Arc::downgrade(files);
+        if !self.playlist.ptr_eq(&current) {
+            self.playlist = current;
+            self.durations = Arc::default();
+        }
+        while let Ok((list, path, seconds)) = self.duration_rx.try_recv() {
+            if self.playlist.ptr_eq(&list) {
+                Arc::make_mut(&mut self.durations).insert(path, seconds);
+            }
+        }
+    }
+
+    pub fn request_duration(&mut self, path: String) {
+        // Missing rows are requested again on redraw if the queue is full.
+        if self.durations.contains_key(&path) || self.tx.len() >= 32 {
+            return;
+        }
+        // A zero marks pending or unavailable, so neither is resubmitted.
+        Arc::make_mut(&mut self.durations).insert(path.clone(), 0.0);
+        if !path.contains("://") {
+            let _ = self.tx.send(ProbeJob::Duration(path, self.playlist.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quality_uses_a_single_middle_dot() {
+        let sample = super::Probe { duration: 0.0, width: 1920, height: 1080, codec: "HEVC".into(), hdr: Some("HDR10"), thumb: None };
+        assert_eq!(sample.format(), "1080p HDR10 · HEVC");
+    }
+
+    use super::*;
+
+    #[test]
+    fn thumbnail_prefers_detail_to_fades_or_title_cards() {
+        let detailed = [60, 85, 95, 255, 85, 100, 120, 255, 190, 160, 150, 255, 185, 185, 185, 255];
+        let score = frame_score(&detailed);
+        assert!(score > 42.0);
+        assert!(score > frame_score(&[0; 64]));
+        assert!(score > frame_score(&[255; 64]));
+        assert!(score > frame_score(&[128; 64]));
+        assert!(score > frame_score(&[0, 0, 0, 255, 255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn playlist_reads_duration_without_home_thumbnail() {
+        ff::init().unwrap();
+        let demo = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/demo.mp4");
+        assert!(playlist_duration(demo) > 0.0);
+        assert_eq!(playlist_duration("https://example.invalid/video"), 0.0);
+        assert_eq!(playlist_duration("missing-file-for-duration-test.mp4"), 0.0);
     }
 }
 
@@ -285,8 +419,7 @@ enum PrevMsg {
 pub type Preview = (u64, f64, usize, usize, Vec<u8>);
 
 /// Seek-bar previews for the open file, decoded on the CPU from keyframes
-/// only (so a frame costs one keyframe decode). On open it prefetches ~40
-/// frames spread over the file; hover requests jump the queue, latest wins.
+/// only. Prefetch a few pictures between hover requests, latest hover wins.
 pub struct Previewer {
     tx: Sender<PrevMsg>,
     pub rx: Receiver<Preview>,
@@ -300,17 +433,18 @@ struct PrevFile {
     idx: usize,
     tb: f64,
     pq: bool,
+    geometry: Geometry,
     prefetch: std::collections::VecDeque<f64>,
 }
 
 impl PrevFile {
     fn open(gen: u64, path: &str) -> Option<Self> {
         let input = ff::format::input(&path).ok()?;
-        let (idx, par, tb, pq) = {
+        let (idx, par, tb, pq, geometry) = {
             let st = input.streams().best(ff::media::Type::Video)?;
             let tb = st.time_base();
             let raw = unsafe { st.parameters().as_ptr() };
-            (st.index(), st.parameters(), tb.numerator() as f64 / tb.denominator().max(1) as f64, hdr_kind(raw) == Some("HDR10"))
+            (st.index(), st.parameters(), tb.numerator() as f64 / tb.denominator().max(1) as f64, hdr_kind(raw) == Some("HDR10"), Geometry::from_stream(&st))
         };
         let duration = if input.duration() > 0 { input.duration() as f64 / ffi::AV_TIME_BASE as f64 } else { 0.0 };
         let mut ctx = ff::codec::context::Context::from_parameters(par).ok()?;
@@ -320,9 +454,9 @@ impl PrevFile {
             (*c).skip_frame = ffi::AVDiscard::AVDISCARD_NONKEY; // keyframes only
         }
         let dec = ctx.decoder().video().ok()?;
-        let n = 40;
+        let n = (duration / 30.0).ceil().clamp(1.0, 20.0) as usize;
         let prefetch = if duration > 1.0 { (0..n).map(|i| duration * (i as f64 + 0.5) / n as f64).collect() } else { Default::default() };
-        Some(Self { gen, input, dec, idx, tb, pq, prefetch })
+        Some(Self { gen, input, dec, idx, tb, pq, geometry, prefetch })
     }
 
     /// The keyframe at or before `t`, as (its time, RGBA).
@@ -352,7 +486,7 @@ impl PrevFile {
             }
         }
         let pts = frame.timestamp().or(frame.pts())?;
-        Some((pts as f64 * self.tb, to_rgba(&frame, 400, self.pq)?))
+        Some((pts as f64 * self.tb, to_rgba(&frame, 400, self.pq, self.geometry)?))
     }
 }
 
@@ -366,13 +500,19 @@ impl Previewer {
                 // wait for work, then take everything queued: the newest
                 // request wins, an Open/Close resets
                 let first = if file.as_ref().is_some_and(|f| !f.prefetch.is_empty()) {
-                    jobs.try_recv().ok()
+                    // Pace speculative reads, wake immediately for a real request.
+                    match jobs.recv_timeout(std::time::Duration::from_millis(120)) {
+                        Ok(m) => Some(m),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    }
                 } else {
                     match jobs.recv() {
                         Ok(m) => Some(m),
                         Err(_) => return,
                     }
                 };
+                let prefetch_due = first.is_none();
                 let mut want = None;
                 for m in first.into_iter().chain(std::iter::from_fn(|| jobs.try_recv().ok())) {
                     match m {
@@ -392,6 +532,9 @@ impl Previewer {
                     }
                 }
                 let Some(f) = file.as_mut() else { continue };
+                if !prefetch_due && want.is_none() {
+                    continue;
+                }
                 let t = match want.or_else(|| f.prefetch.pop_front()) {
                     Some(t) => t,
                     None => continue,
