@@ -4,11 +4,13 @@
 
 # Motio
 
-**A GPU-first video player for Windows with real-time frame interpolation.**
+**A Windows video player with a local movie and TV library and real-time GPU frame interpolation.**
 
-**[Download](#download)** &nbsp;·&nbsp; **[Features](#features)** &nbsp;·&nbsp; **[Screenshots](#screenshots)** &nbsp;·&nbsp; **[Shortcuts](#keyboard-shortcuts)** &nbsp;·&nbsp; **[Build](#building-from-source)**
+**[Website](https://motio.ship.ai.id/)** &nbsp;·&nbsp; **[Download](#download)** &nbsp;·&nbsp; **[Features](#features)** &nbsp;·&nbsp; **[Screenshots](#screenshots)** &nbsp;·&nbsp; **[Shortcuts](#keyboard-shortcuts)** &nbsp;·&nbsp; **[Build](#building-from-source)**
 
-<br />
+**[New in v0.3.0](docs/release-notes/v0.3.0.md)**<br />
+Browse your local movies and TV shows in a [library](#creating-a-library) with posters and silent previews.<br />
+Open one video and Motio builds a [folder playlist](#navigating-videos) in natural order (episode 2 before 10).
 
 <img src="docs/screenshots/player.png" width="900" alt="Motio playing Big Buck Bunny, with the seek bar and playback controls along the bottom" />
 
@@ -34,10 +36,10 @@ Footage: <i>Big Buck Bunny</i> © Blender Foundation, <a href="https://peach.ble
 ## Features
 
 - **Library** - browse Recently added, Watchlist and Collections, search by title or year,
-  and play a version, episode or chapter. Metadata lookup is local by default.
-- **Playlists** - open a video to browse its folder in natural order (episode 2 before 10).
-  Select several files or drop a folder to build a playlist. Add or remove items, shuffle,
-  repeat one file or repeat the whole list.
+  and choose a movie version, season, episode or chapter. Motio uses local artwork and NFO
+  files by default. TMDB lookup is optional.
+- **Playlists** - open a folder or select several files. See durations, jump to another file,
+  add or remove items, shuffle, or repeat one file or the whole list.
 - **Playback** - resume local videos, skip detected intros, jump to chapters or saved bookmarks,
   loop a section and step through frames. Open URLs, change speed with pitch preserved, take
   screenshots or switch to the always-on-top mini player.
@@ -80,7 +82,7 @@ Footage: <i>Big Buck Bunny</i> © Blender Foundation, <a href="https://peach.ble
 
 ## Download
 
-Get the latest build from [Releases](https://github.com/mastomii/motio/releases):
+Get the [latest Windows release](https://github.com/mastomii/motio/releases/latest).
 
 - **`motio-<version>-setup.exe`** - installer. Installs for your account without admin rights
   (or for everyone if you choose) and can add Motio to "Open with" for video files without
@@ -151,18 +153,22 @@ It stays out of the portable folder. If you remove the saved credential, Motio f
 - **Settings → Video → Ambient light** uses the colours at the edges of the picture to light unused
   screen space. **View → Rotate, zoom & crop → Crop → Auto remove black bars** detects
   stable black borders inside the video. These options are saved independently.
-- Motio remembers audio and subtitle choices and picture and sound presets per series.
-  When autoplay is on, it prepares the next local playlist file in the last five seconds.
-  The decoder still needs to initialise when the file changes.
+- Motio remembers your audio and subtitle choices, picture settings and sound profile for each series.
 
 ### Navigating videos
 
-With multiple videos, **Previous** and **Next** appear beside the playback controls.
-Click **Playlist** above the timeline to open the side panel. It shows the file names,
-durations and current video. Select a row to play it or press **Esc** to close the panel.
-**Auto-play next file** is on by default. Turn it off in the playback menu to advance manually.
-The playlist lasts for the session. Local bookmarks survive a restart. Seeking, frame stepping
-and A–B loops require a seekable source.
+Drop a folder onto Motio or choose **File → Open folder** to play from the first video.
+To queue just the files you want, press **Ctrl+O** and select several videos.
+Use **File → Add to playlist** to add more while watching.
+
+With multiple videos, use **Previous** and **Next** beside the playback controls. Click
+**Playlist** above the timeline to see file names, durations and the current video.
+Select a row to play it or press **Esc** to close the panel.
+
+**Playback → Auto-play next file** is on by default. Motio checks the next local file in
+the last five seconds of playback and starts decoding it when the current video ends.
+The playlist lasts for the session. Libraries and local bookmarks survive a restart.
+Seeking, frame stepping and A–B loops require a seekable source.
 
 ### Comparing presets
 
@@ -180,8 +186,10 @@ Reselecting a picture preset or audio profile leaves its comparison mode.
 ### Interpolation quality
 
 By default Motio targets the display refresh rate. **Auto** starts with a RIFE input width of
-up to 832 pixels, lowers it under load and raises it again when there is room. **Fast**,
-**Balanced** and **Best** cap the width at 512, 640 and 832 pixels respectively.
+up to 832 pixels, lowers it under load and raises it again when there is room. If interpolation
+still falls behind at the minimum width, Motio plays the original frames for eight seconds
+before trying again. **Fast**, **Balanced** and **Best** cap the width at 512, 640 and 832
+pixels respectively.
 
 Interpolation skips late frames and turns off above 1× speed. If RIFE cannot load, Motio tries
 NVIDIA Optical Flow (`fruc_vulkan`) where available. Press **Tab** to check playback statistics.
@@ -190,20 +198,20 @@ NVIDIA Optical Flow (`fruc_vulkan`) where available. Press **Tab** to check play
 
 | Key | Action | Key | Action |
 |---|---|---|---|
-| Space | Play, pause | I | Frame interpolation on/off |
+| Space | Play, pause or replay | I | Frame interpolation on/off |
 | ← → | Seek 5 s (Ctrl: 30 s) | E | Enhancement on/off |
 | ↑ ↓ | Volume | B | Compare with the original |
 | M | Mute | Ctrl+P | Settings |
 | [ ] Backspace | Slower, faster, normal speed | Tab | Statistics |
 | C / A | Cycle subtitles / audio tracks | F, F11 | Fullscreen |
-| Z X | Subtitle delay | Ctrl+M | Mini player |
+| Z / X | Subtitle delay −0.1 s / +0.1 s | Ctrl+M | Mini player |
 | Home, S | Go to start, stop | T | Always on top |
 | PgUp / PgDn or N | Previous / next file | Ctrl+S | Screenshot |
 | , / . | Step back / forward one frame | Ctrl+G | Go to time |
 | L | Set loop start, end, then clear | Ctrl+B | Add local bookmark |
 | 1 - 9 | Open a recent file | Ctrl+O / Ctrl+U | Open file / URL |
-| Ctrl+W / Ctrl+Q | Close file / quit | Esc | Dismiss menu or leave fullscreen |
-| F1 | Show shortcuts | | |
+| Ctrl+W / Ctrl+Q | Close file / quit | Esc | Cancel opening, close menu or panel, exit fullscreen |
+| F1 | Show shortcuts | Enter | Retry after a file fails to open |
 
 Media keys also work while the player has focus.
 
