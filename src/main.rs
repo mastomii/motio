@@ -193,6 +193,17 @@ struct Session {
     intro: Option<intro::Intro>,
 }
 
+impl Session {
+    fn can_sync(&self, store: &subs::SubStore) -> bool {
+        let info = &self.media.info;
+        info.has_audio && self.requested_sub.is_none() && match self.sub {
+            SubSel::Embedded(i) => info.seekable && info.sub_tracks.iter().any(|t| t.0 == i && t.2.text_sub),
+            SubSel::External(_) => store.complete && !store.events.is_empty(),
+            SubSel::Off => false,
+        }
+    }
+}
+
 /// Audio intro detection running in the background.
 struct IntroJob {
     path: String,
@@ -204,9 +215,7 @@ struct IntroJob {
 struct SyncJob {
     progress: Arc<AtomicU32>,
     cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Result<sync::Fit, String>>,
-    /// The subtitle events it started from.
-    orig: Vec<SubEvent>,
+    rx: mpsc::Receiver<Result<(sync::Fit, Vec<SubEvent>), String>>,
 }
 
 #[derive(Default)]
@@ -1177,7 +1186,7 @@ impl App {
             v.synced = s.synced.clone();
             {
                 let store = s.media.subs.lock().unwrap();
-                v.sub_can_sync = store.complete && !store.events.is_empty() && i.has_audio;
+                v.sub_can_sync = s.can_sync(&store);
                 let t = v.pos - s.sub_delay;
                 v.sub_now = store.at(t).filter(|e| !(self.hide_ads && e.ad)).cloned().collect();
             }
@@ -1782,34 +1791,39 @@ impl App {
             return;
         }
         let (Some(s), Some(path)) = (self.session.as_ref(), self.current.clone()) else { return };
-        let orig = match &s.sub_orig {
-            Some(o) => Some(o.clone()),
-            None => {
-                let st = s.media.subs.lock().unwrap();
-                st.complete.then(|| st.events.clone())
+        let source = {
+            let store = s.media.subs.lock().unwrap();
+            if !s.can_sync(&store) {
+                return;
+            }
+            if let Some(orig) = &s.sub_orig {
+                sync::Source::Loaded(orig.clone())
+            } else if let SubSel::Embedded(i) = s.sub {
+                sync::Source::Embedded(i)
+            } else {
+                sync::Source::Loaded(store.events.clone())
             }
         };
         let stream = s.audio_track;
-        let Some(orig) = orig else {
-            self.toast2("Can't sync", "load a subtitle file first");
-            return;
-        };
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
-        let (p2, c2, events) = (progress.clone(), cancel.clone(), orig.clone());
-        std::thread::Builder::new()
+        let (p2, c2) = (progress.clone(), cancel.clone());
+        let worker = std::thread::Builder::new()
             .name("motio-sync".into())
             .spawn(move || {
                 let t0 = Instant::now();
-                let r = sync::speech_map(&path, stream, &p2, &c2)
-                    .and_then(|map| sync::fit(&events, &map))
+                let r = sync::analyse(&path, stream, source, &p2, &c2)
+                    .and_then(|(map, events)| sync::fit(&events, &map).map(|fit| (fit, events)))
                     .map_err(|e| format!("{e:#}"));
                 log::info!("subtitle sync took {:.1}s", t0.elapsed().as_secs_f64());
                 let _ = tx.send(r);
-            })
-            .ok();
-        self.sync = Some(SyncJob { progress, cancel, rx, orig });
+            });
+        if let Err(e) = worker {
+            self.toast2("Couldn't sync", e.to_string());
+            return;
+        }
+        self.sync = Some(SyncJob { progress, cancel, rx });
         self.toast2("Syncing subtitles", "listening for speech…");
     }
 
@@ -2007,9 +2021,9 @@ impl App {
 
         if let Some(job) = &self.sync {
             if let Ok(res) = job.rx.try_recv() {
-                let job = self.sync.take().unwrap();
+                self.sync = None;
                 match res {
-                    Ok(fit) => {
+                    Ok((fit, orig)) => {
                         log::info!(
                             "sync: scale {:.5}, offset {:+.2}s, {} pieces, match {:.0}% (before {:.0}%)",
                             fit.scale, fit.offset, fit.pieces, fit.match_rate * 100.0, fit.before * 100.0
@@ -2024,7 +2038,7 @@ impl App {
                             let label = st.label.clone();
                             st.replace(fit.events, label, true);
                             drop(st);
-                            s.sub_orig = Some(job.orig);
+                            s.sub_orig = Some(orig);
                             s.sub_delay = 0.0;
                             let mut what = format!("{}{:.2} s", if fit.offset >= 0.0 { "+" } else { "−" }, fit.offset.abs());
                             if (fit.scale - 1.0).abs() > 1e-4 {
@@ -2154,6 +2168,11 @@ impl App {
             }
             match reply.cmd {
                 Cmd::SetAudioTrack(i) => {
+                    if s.audio_track != Some(i) {
+                        if let Some(job) = self.sync.take() {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
                     s.audio_track = Some(i);
                     if let Some(track) = s.media.info.audio_tracks.iter().find(|t| t.0 == i) {
                         if let Some(active) = self.active_series.as_mut().filter(|a| a.pending_audio == Some(i)) {
@@ -2644,16 +2663,19 @@ fn main() -> Result<()> {
         .filter_module("ureq::util", log::LevelFilter::Off)
         .init();
     media::init()?;
-    // `motio --sync-test <video> <subtitles>`: run auto-sync without a window
+    // `motio --sync-test <video> <subtitle-file|stream:index>`: run auto-sync without a window
     let raw: Vec<String> = std::env::args().collect();
     if raw.get(1).map(String::as_str) == Some("--sync-test") && raw.len() >= 4 {
         let (video, sub) = (&raw[2], &raw[3]);
-        let ev = subs::load_file(sub)?;
-        let ads: Vec<&str> = ev.iter().filter(|e| e.ad).map(|e| e.text.as_str()).collect();
-        println!("{} lines, adverts: {ads:?}", ev.len());
+        let source = match sub.strip_prefix("stream:") {
+            Some(index) => sync::Source::Embedded(index.parse()?),
+            None => sync::Source::Loaded(subs::load_file(sub)?),
+        };
         let t0 = Instant::now();
         let (p, c) = (AtomicU32::new(0), AtomicBool::new(false));
-        let map = sync::speech_map(video, None, &p, &c)?;
+        let (map, ev) = sync::analyse(video, None, source, &p, &c)?;
+        let ads: Vec<&str> = ev.iter().filter(|e| e.ad).map(|e| e.text.as_str()).collect();
+        println!("{} lines, adverts: {ads:?}", ev.len());
         let known = map.iter().filter(|&&x| x != 0).count();
         let speech = map.iter().filter(|&&x| x > 0).count();
         println!("speech map {:.1}s: {:.0}% analysed, {:.0}% of it speech", t0.elapsed().as_secs_f64(), known as f64 * 100.0 / map.len().max(1) as f64, speech as f64 * 100.0 / known.max(1) as f64);

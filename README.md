@@ -8,6 +8,9 @@
 
 **[Website](https://motio.ship.ai.id/)** &nbsp;·&nbsp; **[Download](#download)** &nbsp;·&nbsp; **[Features](#features)** &nbsp;·&nbsp; **[Screenshots](#screenshots)** &nbsp;·&nbsp; **[Shortcuts](#keyboard-shortcuts)** &nbsp;·&nbsp; **[Build](#building-from-source)**
 
+**[New in v0.3.1](docs/release-notes/v0.3.1.md)**<br />
+Sync embedded text subtitles to the selected audio track without extracting a subtitle file.
+
 **[New in v0.3.0](docs/release-notes/v0.3.0.md)**<br />
 Browse your local movies and TV shows in a [library](#creating-a-library) with posters and silent previews.<br />
 Open one video and Motio builds a [folder playlist](#navigating-videos) in natural order (episode 2 before 10).
@@ -54,8 +57,9 @@ Footage: <i>Big Buck Bunny</i> © Blender Foundation, <a href="https://peach.ble
   Adjust the 10-band equalizer, dialogue boost, volume leveler and virtual surround. Bypass
   effects to compare, choose an output device or adjust audio delay by up to ±2 seconds.
 - **Tracks** - set preferred audio and subtitle languages, including **Off** and **Forced only**
-  for subtitles. Adjust subtitle styling and delay or use **Sync to audio** with a complete
-  subtitle file and an audio track. Supported formats include SRT, ASS, VTT and PGS.
+  for subtitles. Adjust subtitle styling and delay, or use **Sync to audio** with an external
+  subtitle file or an embedded text track (SRT, ASS, VTT). Sync uses the selected audio track
+  and never modifies the video. Bitmap subtitles such as PGS support manual delay.
 - **Standalone** - FFmpeg 9.1, ONNX Runtime and the model are bundled and the C runtime is linked
   statically. Nothing to install besides a GPU driver.
 

@@ -2,8 +2,8 @@
 //! store the UI reads, external files, and spotting advertisement lines.
 //!
 //! Embedded tracks are decoded by the demux thread as packets arrive (a 4K
-//! remux can be 60 GB; reading it twice is not an option). External files are
-//! small and decoded whole, which also makes them syncable (see `sync`).
+//! remux can be 60 GB). Only explicit sync reads a whole embedded text track,
+//! in the same pass as speech analysis. External files are decoded whole.
 
 use std::sync::{Arc, Mutex};
 
@@ -33,6 +33,7 @@ pub struct TrackFlags {
     pub language: Option<&'static str>,
     pub forced: bool,
     pub default: bool,
+    pub text_sub: bool,
 }
 
 impl TrackFlags {
@@ -91,7 +92,7 @@ pub struct SubStore {
     pub gen: u64,
     /// Where this track came from: an external file, or an embedded stream.
     pub label: String,
-    /// The track is complete (external file), so it can be auto-synced.
+    /// Full timeline (external or synced embedded); ignore streamed packets.
     pub complete: bool,
     longest: f64,
 }
@@ -112,6 +113,9 @@ impl SubStore {
     /// Insert a streamed event (dedupes repeats after a seek; closes the
     /// open-ended event before it).
     pub fn push(&mut self, ev: SubEvent) {
+        if self.complete {
+            return;
+        }
         if ev.end.is_finite() {
             self.longest = self.longest.max(ev.end - ev.start);
         }
@@ -243,6 +247,13 @@ fn ass_to_text(ass: &str) -> String {
         }
     }
     clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
+pub fn is_text_sub(id: ff::codec::Id) -> bool {
+    unsafe {
+        let desc = ffi::avcodec_descriptor_get(id.into());
+        !desc.is_null() && (*desc).props & ffi::AV_CODEC_PROP_TEXT_SUB as i32 != 0
+    }
 }
 
 /// A subtitle decoder for one stream.
@@ -496,8 +507,8 @@ mod tests {
 
     #[test]
     fn language_preference_respects_disposition_and_off() {
-        let en = TrackFlags { language: language_name("eng"), forced: true, default: false };
-        let id = TrackFlags { language: language_name("id-ID"), forced: false, default: true };
+        let en = TrackFlags { language: language_name("eng"), forced: true, ..Default::default() };
+        let id = TrackFlags { language: language_name("id-ID"), default: true, ..Default::default() };
         let tracks = vec![(2, String::new(), id), (4, String::new(), en), (5, String::new(), TrackFlags { forced: false, ..en })];
         assert_eq!(preferred_track(&tracks, "Automatic"), Some(4));
         assert_eq!(preferred_track(&tracks, "Forced only"), Some(4));
@@ -532,6 +543,19 @@ mod tests {
         assert_eq!(store.at(81.0).count(), 0);
         store.push(SubEvent { images: vec![image], ..event(0.0) });
         assert_eq!(store.at(1.0).count(), 1);
+    }
+
+    #[test]
+    fn streamed_packets_cannot_restore_old_timing_after_sync() {
+        let mut store = SubStore::default();
+        let cue = |start| SubEvent { text: "Dialogue".into(), ..event(start) };
+        store.replace(vec![cue(10.0)], String::new(), true);
+        store.push(cue(1.0));
+        assert_eq!(store.at(1.5).count(), 0);
+        assert_eq!(store.at(10.5).count(), 1);
+        store.clear();
+        store.push(cue(1.0));
+        assert_eq!(store.at(1.5).count(), 1);
     }
 
     #[test]

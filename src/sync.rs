@@ -23,7 +23,7 @@ use ffmpeg_next as ff;
 use ff::ffi;
 
 use crate::dsp::Biquad;
-use crate::subs::SubEvent;
+use crate::subs::{self, SubDecoder, SubEvent, SubStore};
 
 /// Speech-map resolution.
 pub const STEP: f64 = 0.01;
@@ -31,10 +31,14 @@ pub const STEP: f64 = 0.01;
 /// Per 10 ms: +1 speech, −1 no speech, 0 not analysed.
 pub type SpeechMap = Vec<i8>;
 
-/// Analyse the speech in `stream` of `path` (None = best audio). Long files
-/// are sampled: 75 s out of every 150 s, so a 60 GB remux is not read whole;
-/// unsampled time counts as unknown in the fit. `progress` goes 0..1000.
-pub fn speech_map(path: &str, stream: Option<usize>, progress: &AtomicU32, cancel: &AtomicBool) -> Result<SpeechMap> {
+pub enum Source {
+    Embedded(usize),
+    Loaded(Vec<SubEvent>),
+}
+
+/// Collect the selected text track in the audio pass. Only a complete timeline
+/// allows sampling long files (75 s out of every 150 s) without losing cues.
+pub fn analyse(path: &str, stream: Option<usize>, source: Source, progress: &AtomicU32, cancel: &AtomicBool) -> Result<(SpeechMap, Vec<SubEvent>)> {
     let mut input = ff::format::input(&path)?;
     let duration = if input.duration() > 0 { input.duration() as f64 / ffi::AV_TIME_BASE as f64 } else { 0.0 };
     let (idx, par, tb) = {
@@ -44,11 +48,25 @@ pub fn speech_map(path: &str, stream: Option<usize>, progress: &AtomicU32, cance
         };
         (st.index(), st.parameters(), st.time_base())
     };
-    // only the audio stream is wanted: let the demuxer skip the rest
+    let mut store = SubStore::default();
+    let mut sub = match source {
+        Source::Loaded(events) => {
+            store.events = events;
+            None
+        }
+        Source::Embedded(i) => {
+            let st = input.stream(i).ok_or_else(|| anyhow!("no subtitle stream {i}"))?;
+            if !subs::is_text_sub(st.parameters().id()) {
+                return Err(anyhow!("select a text subtitle track"));
+            }
+            Some((i, SubDecoder::new(st.parameters(), st.time_base())?))
+        }
+    };
+    // Skip video and all unselected streams.
     unsafe {
         let ctx = input.as_mut_ptr();
         for i in 0..(*ctx).nb_streams as usize {
-            if i != idx {
+            if i != idx && !sub.as_ref().is_some_and(|(s, _)| *s == i) {
                 (**(*ctx).streams.add(i)).discard = ffi::AVDiscard::AVDISCARD_ALL;
             }
         }
@@ -58,7 +76,7 @@ pub fn speech_map(path: &str, stream: Option<usize>, progress: &AtomicU32, cance
     let mut sum = vec![0f32; n];
     let mut cnt = vec![0u16; n];
 
-    let windows: Vec<(f64, f64)> = if duration <= 0.0 || duration < 1800.0 {
+    let windows: Vec<(f64, f64)> = if sub.is_some() || duration < 1800.0 {
         vec![(0.0, f64::INFINITY)]
     } else {
         let (len, every) = (75.0, 150.0);
@@ -82,13 +100,25 @@ pub fn speech_map(path: &str, stream: Option<usize>, progress: &AtomicU32, cance
         }
         // band-pass to the voice range, rebuilt per window (fresh state)
         let mut rate_seen = 0u32;
-        let mut packets = input.packets();
         'win: loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("cancelled"));
             }
-            let Some((st, pkt)) = packets.next() else { break };
-            if st.index() != idx || dec.send_packet(&pkt).is_err() {
+            let mut pkt = ff::Packet::empty();
+            match pkt.read(&mut input) {
+                Ok(()) => {}
+                Err(ff::Error::Eof) => break,
+                Err(e) => return Err(e.into()),
+            }
+            if let Some((i, decoder)) = &mut sub {
+                if pkt.stream() == *i {
+                    if let Some(event) = decoder.decode(&pkt) {
+                        store.push(event);
+                    }
+                    continue;
+                }
+            }
+            if pkt.stream() != idx || dec.send_packet(&pkt).is_err() {
                 continue;
             }
             while dec.receive_frame(&mut frame).is_ok() {
@@ -132,7 +162,7 @@ pub fn speech_map(path: &str, stream: Option<usize>, progress: &AtomicU32, cance
     }
     progress.store(1000, Ordering::Relaxed);
     let db: Vec<Option<f32>> = (0..n).map(|i| (cnt[i] > 8).then(|| 10.0 * (sum[i] / cnt[i] as f32 + 1e-12).log10())).collect();
-    Ok(detect_speech(&db))
+    Ok((detect_speech(&db), store.events))
 }
 
 /// abuffer → one voice channel (centre if there is one) as float.
