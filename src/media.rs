@@ -452,6 +452,7 @@ impl Media {
                 language: crate::subs::language_name(&lang),
                 default: st.disposition().contains(ff::format::stream::Disposition::DEFAULT),
                 forced: st.disposition().contains(ff::format::stream::Disposition::FORCED),
+                text_sub: kind == ff::media::Type::Subtitle && crate::subs::is_text_sub(st.parameters().id()),
             };
             let title = st.metadata().get("title").map(str::to_string).unwrap_or_default();
             let lang_name = crate::subs::language_name(&lang).map(str::to_string).unwrap_or(lang.clone());
@@ -1078,6 +1079,11 @@ impl Demuxer {
             if packet.stream() == self.vidx {
                 pending_video = self.send_video(VMsg::Packet(packet));
             } else if self.sub.as_ref().is_some_and(|(i, _)| *i == packet.stream()) {
+                // A successful sync owns the full timeline, including after seeks.
+                if self.subs.lock().unwrap().complete {
+                    self.sub = None;
+                    continue;
+                }
                 if let Some(ev) = self.sub.as_mut().unwrap().1.decode(&packet) {
                     let bitmap = !ev.images.is_empty();
                     let mut store = self.subs.lock().unwrap();

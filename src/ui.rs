@@ -164,7 +164,7 @@ pub struct View {
     /// Visible picture size after sample aspect, rotation and cropping.
     pub video_size: (u32, u32),
     pub geometry: Option<crate::geometry::Geometry>,
-    /// A complete subtitle file is loaded (auto-sync possible).
+    /// Selected subtitles can be matched against the active audio.
     pub sub_can_sync: bool,
     /// Auto-sync running: progress 0..1.
     pub sync_progress: Option<f32>,
@@ -1353,7 +1353,7 @@ fn sync_item(ui: &mut egui::Ui, v: &View, a: &mut Vec<Action>) {
             }
         }
         None => {
-            let hint = if v.sub_can_sync { "" } else { "needs a file" };
+            let hint = if v.sub_can_sync { "" } else { "needs text subtitles and audio" };
             if item(ui, "", "Sync to audio", hint, v.sub_can_sync) {
                 a.push(Action::SyncSubs);
             }
